@@ -1,78 +1,106 @@
 #!/usr/bin/env python3
-"""Measure the prose style of published papers and write style_baseline.json.
+"""Measure published papers the way stylecheck.py measures a manuscript, and write the range it compares with.
 
-    python scripts/style_baseline.py                      # reads paper_assets/style_corpus/*
-    python scripts/style_baseline.py --corpus ~/venue-papers
+    python style_baseline.py --corpus paper_assets/style_corpus --about "12 papers of the target journal"
+    python style_baseline.py --corpus ~/papers --out baselines/or.json --about "..."
 
-Statistics: mean sentence length, sentence-length CV, sentence-initial connective
-rate, intensifier / generic-verb / abstract-noun rates per 1000 words, mean
-paragraph length, acronym count, the venue's vocabulary (words used at least
-twice: stylecheck item 30 lets them pass) and its hyphenated spellings (item 31). stylecheck.py (and check.py through it) loads the JSON when it exists.
+The corpus is a folder with one entry per paper: a .tex or .txt file, or a folder with the LaTeX sources (the main file is the
+largest .tex with \\documentclass; \\input and \\include are followed). The sources are read as text, never compiled. Ten papers
+or more give a usable upper end; with two or three it is the maximum of those. stylecheck.py takes the file through
+--baseline, and by itself when it is called style_baseline.json and stands next to it.
+
+Written: for every check the rate per 1,000 words of the median paper and of the ninth in ten; the variation of the sentence
+length; the words and hyphen spellings that at least two papers (and a tenth of them) use, which are then allowed.
 """
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
+import math
 import re
 import statistics
+import sys
+import tempfile
 from pathlib import Path
 
-# the same word lists the checker counts with (stylecheck.py sits next to this file)
-from stylecheck import ABSTRACT_NOUNS, CONNECTIVES, GENERIC_VERBS, INTENSIFIERS
-
-ap = argparse.ArgumentParser(description=__doc__)
-ap.add_argument("--corpus", type=Path, default=Path(__file__).resolve().parents[1] / "style_corpus")
-ap.add_argument("--out", type=Path, default=Path(__file__).resolve().parent / "style_baseline.json")
-args = ap.parse_args()
-
-files = sorted(list(args.corpus.glob("*.tex")) + list(args.corpus.glob("*.txt")))
-if not files:
-    raise SystemExit(f"no .tex/.txt in {args.corpus}")
+import stylecheck as sc
 
 
-def prose(t: str) -> str:
-    t = re.sub(r"(?<!\\)%.*", "", t)
-    t = re.sub(r"\\begin\{(equation|align|tabular|algorithmic|figure|table)\*?\}.*?\\end\{\1\*?\}", " ", t, flags=re.S)
-    t = re.sub(r"\$[^$]*\$", " ", t)
-    t = re.sub(r"\\[A-Za-z]+\*?(?:\[[^\]]*\])?(?:\{[^}]*\})?", " ", t)
-    return t
+def flatten(path: Path, root: Path, depth: int = 0) -> str:
+    text = re.sub(r"(?m)^[ \t]*%.*$", "", path.read_text(encoding="utf-8", errors="replace"))
+
+    def sub(m):
+        name = m.group(1).strip()
+        f = root / (name if name.endswith(".tex") else name + ".tex")
+        return flatten(f, root, depth + 1) if f.is_file() and depth < 5 else ""
+    return re.sub(r"(?<!\\)\\(?:input|include|subfile)\s*\{([^}]+)\}", sub, text)
 
 
-sent_lens, para_lens, conn, inten, gener, abstr, words, acr = [], [], 0, 0, 0, 0, 0, set()
-vocab: dict[str, int] = {}
-hyphenated: set[str] = set()
-for f in files:
-    t = prose(f.read_text(encoding="utf-8", errors="replace"))
-    for w in re.findall(r"[a-z]{4,}", t.lower()):
-        vocab[w] = vocab.get(w, 0) + 1
-    hyphenated.update(w.lower() for w in re.findall(r"\b[A-Za-z]+-[A-Za-z]+\b", t))
-    for para in re.split(r"\n\s*\n", t):
-        ss = [s for s in re.split(r"(?<=[.!?])\s+", para) if len(s.split()) >= 3]
-        if ss:
-            para_lens.append(len(ss))
-        for s in ss:
-            n = len(s.split()); sent_lens.append(n); words += n
-            low = s.lower()
-            conn += low.startswith(CONNECTIVES)
-            inten += sum(len(re.findall(r"\b%s\b" % w, low)) for w in INTENSIFIERS)
-            gener += sum(len(re.findall(r"\b%s[sd]?\b" % w, low)) for w in GENERIC_VERBS)
-            abstr += sum(len(re.findall(r"\b%ss?\b" % w, low)) for w in ABSTRACT_NOUNS)
-    acr.update(re.findall(r"\(([A-Z]{2,6})\)", t))
+def papers(corpus: Path) -> dict[str, str]:
+    """name -> text of every paper: one file each, without the bibliography."""
+    out = {}
+    for entry in sorted(corpus.iterdir()):
+        files = [entry] if entry.suffix in {".tex", ".txt"} else sorted(entry.rglob("*.tex")) if entry.is_dir() else []
+        mains = [f for f in files if entry.suffix == ".txt" or re.search(r"^[^%\n]*\\documentclass", f.read_text(encoding="utf-8", errors="replace"), re.M)] or files[:1]
+        if mains:
+            top = max(mains, key=lambda f: f.stat().st_size)
+            text = top.read_text(encoding="utf-8", errors="replace") if top.suffix == ".txt" else flatten(top, top.parent)
+            out[entry.name] = re.split(r"\\begin\{thebibliography\}|\\bibliography\{|\\printbibliography", text)[0]
+    return out
 
-k = 1000.0 / max(words, 1)
-baseline = dict(
-    corpus=[f.name for f in files], words=words, sentences=len(sent_lens),
-    sent_mean=round(statistics.mean(sent_lens), 1),
-    sent_cv=round(statistics.pstdev(sent_lens) / statistics.mean(sent_lens), 3),
-    connectives=round(conn / max(len(files), 1) / 8, 2),   # per section-sized unit (~1/8 paper)
-    intensifier_per_k=round(inten * k, 2), generic_verb_per_k=round(gener * k, 2),
-    abstract_noun_per_k=round(abstr * k, 2),
-    para_mean_sentences=round(statistics.mean(para_lens), 1) if para_lens else None,
-    acronyms_defined=len(acr),
-    vocabulary=sorted(w for w, c in vocab.items() if c >= 2),
-    hyphenated=sorted(hyphenated),
-)
-args.out.write_text(json.dumps(baseline, indent=2), encoding="utf-8")
-print(json.dumps({k: v for k, v in baseline.items() if k not in ("vocabulary", "hyphenated")}, indent=2))
-print(f"vocabulary: {len(baseline['vocabulary'])} words, hyphenated spellings: {len(baseline['hyphenated'])}")
-print(f"\nwritten to {args.out}; stylecheck.py will use it automatically")
+
+def rank(values, q: float) -> float:
+    """Nearest-rank percentile."""
+    v = sorted(values)
+    return v[max(0, math.ceil(q * len(v)) - 1)]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--corpus", type=Path, nargs="+", default=[sc.HERE.parent / "style_corpus"])
+    ap.add_argument("--out", type=Path, default=sc.HERE / "style_baseline.json")
+    ap.add_argument("--about", default=None, help="one line on what the papers are; stylecheck.py prints it")
+    a = ap.parse_args()
+    texts = {n: t for c in a.corpus for n, t in papers(c).items()}
+    if not texts:
+        sys.exit(f"[FAIL] no .tex or .txt in {', '.join(map(str, a.corpus))}")
+    with tempfile.TemporaryDirectory() as tmp:
+        files = []
+        for i, t in enumerate(texts.values()):
+            files.append(Path(tmp) / f"p{i}.tex")
+            files[-1].write_text(t, encoding="utf-8")
+        blank = Path(tmp) / "blank.json"
+
+        def measure(known):
+            blank.write_text(json.dumps({"p90": {}, "known": sorted(known), "papers": 0}), encoding="utf-8")
+            return [sc.review([f], baseline=blank) for f in files]
+        first, need, used = measure(()), max(2, math.ceil(len(files) / 10)), {}
+        for r in first:                                                             # what several papers write is the usage of the field
+            for w in {d.split(" -> ")[0] for name in ("obscure-word", "colloquial-word", "hyphen-chain") for _, d in r.hits[name]}:
+                used[w] = used.get(w, 0) + 1
+        for t in texts.values():
+            for w in set(re.findall(r"\b(?:non|pre|re|sub|multi|co|semi|anti|inter|intra|post|over|under)-[a-z]{3,}\b", sc.prose_of(t).lower())):
+                used[w] = used.get(w, 0) + 1
+        known = {w for w, n in used.items() if n >= need}
+        result = [r for r in measure(known) if r.units >= 1000]
+    if not result:
+        sys.exit("[FAIL] no paper with 1,000 words of prose")
+    rates = {name: [1000 * len(r.hits[name]) / r.units for r in result] for name in sc.CHECKS if name not in ("even-sentences", "sentence-length")}
+    cv = [statistics.pstdev(r.lengths) / statistics.mean(r.lengths) for r in result]
+    base = {"about": a.about or f"{len(result)} published papers", "papers": len(result), "measured": dt.date.today().isoformat(),
+            "median": {k: round(rank(v, .5), 2) for k, v in rates.items()}, "p90": {k: round(rank(v, .9), 2) for k, v in rates.items()},
+            "sentence_cv": {"p10": round(rank(cv, .1), 2), "median": round(rank(cv, .5), 2)},
+            "sentence_length": {"p10": round(rank([statistics.mean(r.lengths) for r in result], .1), 1), "median": round(rank([statistics.mean(r.lengths) for r in result], .5), 1),
+                                "p90": round(rank([statistics.mean(r.lengths) for r in result], .9), 1)},
+            "known": sorted(known)}
+    a.out.parent.mkdir(parents=True, exist_ok=True)
+    a.out.write_text(json.dumps(base, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"[OK] {len(result)} papers, median {rank([r.units for r in result], .5):,} words -> {a.out}")
+    for k in rates:
+        print(f"  {k:20} median {base['median'][k]:6.2f}   ninth in ten {base['p90'][k]:6.2f}   none at all in {sum(x == 0 for x in rates[k])} of {len(result)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

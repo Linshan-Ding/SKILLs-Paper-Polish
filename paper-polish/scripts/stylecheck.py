@@ -1,75 +1,104 @@
 #!/usr/bin/env python3
-"""Prose-style checks for academic text (items 14-27 and 30-33 of the manuscript checkers), standalone.
+"""Where a text stands against published papers: counts of prose habits, their published range, and the places to look at.
 
-    python stylecheck.py sections/*.tex                  # LaTeX sections
-    python stylecheck.py paper/zh-draft.tex --zh         # Chinese text (auto-detected when >30% CJK)
-    python stylecheck.py draft.md notes.txt              # Markdown / plain text (**bold** counts as emphasis;
-                                                         # headings are sections, tables and block quotes are not prose)
-    python stylecheck.py sections/*.tex --baseline style_baseline.json
+    python stylecheck.py sections/*.tex                    # LaTeX sections, or a whole manuscript
+    python stylecheck.py draft.md notes.txt                # Markdown or plain text (**bold** counts as emphasis; headings are
+                                                           # sections; tables, code and block quotes are not prose)
+    python stylecheck.py paper/zh-draft.tex --zh           # Chinese text (found by itself when over 30% of it is Chinese)
+    python stylecheck.py sections/*.tex --baseline or      # the range of a field: or | ml | general, or a file of style_baseline.py
     python stylecheck.py sections/*.tex --method-name FeasiSched   # the one CamelCase name that is allowed
-    python stylecheck.py response.md --genre rebuttal    # response letters and cover letters (--genre letter)
-    python stylecheck.py sections/*.tex --display-style cited      # house style of numbered displays (item 32)
-    python stylecheck.py sections/*.tex --outline-dir notes        # write reverse-outline.md there (item 27)
+    python stylecheck.py response.md --genre rebuttal      # response letters and cover letters (--genre letter)
+    python stylecheck.py sections/*.tex --display-style cited      # the house style of numbered displays
+    python stylecheck.py sections/*.tex --outline-dir notes        # write reverse-outline.md there
+    python stylecheck.py --list                            # every check by name
 
-Items
- 14. no semicolons survive in the running prose
- 15. sentence-initial connectives stay within budget per section
- 16. none of the banned stock phrases appears
- 17. no defensive writing: hedges within budget per section and never stacked in one sentence,
-     every qualifier decidable, no meta-comments, pre-emptive defences, apologies or excuses,
-     disclaimers and scope caveats only in the limitations section, "to the best of our
-     knowledge" at most once outside the abstract
- 18. coined names and self-made acronyms stay within the naming budget
- 19. no mid-sentence colon in the running prose
- 20. no dash used as a parenthetical in the running prose (a range of numbers or of references,
-     20--50 or \\eqref{a}--\\eqref{b}, is not a parenthetical)
- 21. no bold or italic emphasis inside a sentence; run-in headings within budget
- 22. the abstract is a single paragraph
- 23. sentence length varies; triplet lists stay within budget
- 24. intensifiers, generic verbs and abstract nouns stay within density limits
- 25. every prose paragraph in method/experiment sections carries something concrete
- 26. no citation cluster of more than four keys
- 27. a reverse outline (first sentence of every paragraph) is written for review (into --outline-dir)
- 30. vocabulary register, both ways: obscure words where the field uses a plain one, and colloquial
-     words, contractions and ", so" clauses where a paper uses the written form
- 31. symbols and hyphens: arrows and operators standing in for words (prose and tables),
-     hyphen chains, prefix hyphens the field does not use, CamelCase coined names;
-     in Chinese text, ASCII straight quotes and half-width , ; : between Chinese characters
- 32. proofs and derivations: no paragraph-style proofs, no inline relation chains,
-     multi-line derivations carry step justifications or labels; with --display-style cited,
-     a numbered display carries no closing punctuation, follows a sentence that cites its
-     number, and is followed by a new sentence
- 33. scaffolding: enumeration labels, summary and roadmap paragraphs, parenthetical
-     density, "Note that"-style openers (folded into item 15), lists in running text
+What it prints
+  FAIL    decided by the author and never left in: a dash used as a parenthetical, and with --display-style cited a
+          numbered display that breaks that style. Exit code 1.
+  look    more often than in nine of ten published papers: the places to rework first. A text may keep one for a reason.
+  note    for the reader to judge
+  range   everything else, with its rate per 1,000 words (Chinese: characters) and the published upper end
 
-Items 28-29 belong to the manuscript checker (submission package, anonymity), so the
-style items continue at 30. The numbering continues the manuscript checkers' items 1-13 (consistency and venue
-limits, in check.py of the opt-paper-manuscript and ml-paper-manuscript skills), which import
-run_style_checks from this file. A line that legitimately breaks a rule carries a `% style-exempt`
-comment (in Markdown: `<!-- style-exempt -->` on that line). Thresholds come from style_baseline.json when present (style_baseline.py
-measures them from published papers in the target venue) and from the built-in
-defaults otherwise. Exit code 1 on any FAIL.
+The published range comes from baselines/: `or` (operations research and manufacturing), `ml` (machine learning), `general` (both).
+style_baseline.py measures any other set of papers the same way. For Chinese text there is no measured range; the limits are built in.
+A line that breaks a rule on purpose carries `% style-exempt` (in Markdown: `<!-- style-exempt -->`).
 """
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import statistics
 import sys
 from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+# name -> (what is counted, what to do about it). The names are the interface: documents, check.py and the baselines use them.
+CHECKS = {
+    "dash": ("a dash used as a parenthetical", "use commas, or two sentences"),
+    "display-form": ("a numbered display outside the cited style", "the sentence before it ends with its number, no punctuation after it, a new sentence follows"),
+    "semicolon": ("a semicolon in the prose", "end the sentence"),
+    "colon": ("a colon inside a sentence", "write the clause out"),
+    "connective": ("a sentence that opens with a connective", "let the order of the sentences carry the logic"),
+    "stock-phrase": ("a stock phrase", "delete it or state the fact"),
+    "hedge": ("a hedge", "narrow the claim and cite the number"),
+    "stacked-hedge": ("two hedges in one sentence", "keep one at most"),
+    "vague-qualifier": ("a qualifier without its condition", "name the condition, or leave [FACT NEEDED]"),
+    "meta-comment": ("a comment on the writing", "state the point itself"),
+    "defence": ("a defence against an imagined reader", "give the evidence; a real weakness goes to the limitations"),
+    "disclaimer": ("a disclaimer outside the limitations", "state the boundary there as a checkable condition, or delete it"),
+    "scope-caveat": ("a scope caveat outside the limitations", "collect boundaries and future work in one place"),
+    "excuse": ("an apology or an excuse", "drop it, keep the pointer"),
+    "novelty-hedge": ("'to the best of our knowledge' more than once outside the abstract", "keep it once, next to the claim it qualifies"),
+    "acronym": ("a self-made acronym with fewer than ten uses, besides the method's own name", "spell it out"),
+    "coined-name": ("a coined name", "name the mechanism with existing terms"),
+    "bold": ("bold inside running text", "no bold for emphasis"),
+    "italic": ("italic emphasis", "keep it for the first definition of a term"),
+    "run-in-heading": ("a run-in heading", "merge short paragraphs"),
+    "abstract-paragraphs": ("an abstract in several paragraphs", "one paragraph"),
+    "even-sentences": ("sentences of nearly equal length", "vary long and short sentences"),
+    "sentence-length": ("an average sentence length outside the published range", "join sentences that share a subject, or split the long ones"),
+    "triplet": ("a list of three single words", "keep the items that carry information"),
+    "intensifier": ("an intensifier", "give the number"),
+    "generic-verb": ("a generic verb", "name the action"),
+    "abstract-noun": ("an abstract noun", "name the thing"),
+    "empty-paragraph": ("a method or results paragraph with nothing concrete", "add a number, an equation, a reference or an example"),
+    "summary-sentence": ("a paragraph that closes on a summary sentence", "end on the last fact"),
+    "citation-cluster": ("a citation of more than four works at once", "give each work its sentence, or cite the survey"),
+    "obscure-word": ("a word the field does not use", "write the plain one"),
+    "colloquial-word": ("a colloquial word or a contraction", "use the written form"),
+    "so-clause": ("a clause joined by ', so'", "write 'and therefore', or split the sentence"),
+    "symbol-for-word": ("an arrow or an operator in place of a word", "write it out"),
+    "table-arrow": ("an arrow glyph in a table", "say in the caption which direction is better"),
+    "hyphen-chain": ("a chain of three or more hyphenated words", "rewrite it as a phrase"),
+    "compound": ("a hyphenated compound", "use fewer modifiers"),
+    "prose-proof": ("a long proof without a displayed step", "one step per line"),
+    "relation-chain": ("a chain of relations inside a sentence", "set the derivation as a display"),
+    "enumeration": ("an enumerated sequence in the prose", "let the order of the sentences carry the structure"),
+    "summary-paragraph": ("a summary paragraph outside the conclusions", "delete it"),
+    "roadmap": ("a roadmap paragraph outside the introduction", "delete it"),
+    "parenthesis": ("a parenthesis", "cut the aside or make it a sentence"),
+    "abbreviation": ("i.e., e.g. or etc.", "say 'for example', or name the thing"),
+    "list": ("a bullet list", "carry the structure in sentences"),
+    "straight-quotes": ("ASCII quotes around Chinese text", "use the curly quotes \u201c \u201d"),
+}
+DEFENSIVE_NAME = {"vague qualifier": "vague-qualifier", "meta-comment": "meta-comment", "pre-emptive defence": "defence", "disclaimer": "disclaimer",
+                  "scope caveat": "scope-caveat", "apology or excuse": "excuse", "novelty hedge": "novelty-hedge"}
+# Chinese: per 1,000 characters, from the rules (style-rules.md), not from published papers
+ZH_LIMITS = {"connective": 2.0, "hedge": 2.0, "intensifier": 3.0, "generic-verb": 6.0, "abstract-noun": 8.0, "italic": 0.5, "run-in-heading": 1.5,
+             "parenthesis": 8.0, "list": 0.5, "enumeration": 0.5, "obscure-word": 0.5, "colloquial-word": 0.5}
 
 
 def strip_comments(s: str) -> str:
     return re.sub(r"(?<!\\)%.*", "", s)
 
 
-# ---- 14-27, 30-33: prose style ------------------------------------------
-# Written drafts, not the revision pass, are where style is won: these checks
-# run after every section is drafted, then once more over the whole manuscript.
-
 MARK_MATH, MARK_REF = " \u27e6m\u27e7 ", " \u27e6r\u27e7 "      # what prose_of(marks=True) leaves for inline math and references
-MATH_ENVS = r"(?:equation|align|gather|multline|eqnarray|algorithmic|tabular|tabularx|thebibliography|center|titlepage)\*?"
+# environments that hold no prose; a drawing ends its statements with semicolons
+MATH_ENVS = (r"(?:equation|align|alignat|flalign|gather|multline|eqnarray|algorithmic|algorithm|tabular|tabularx|longtable|thebibliography|center|titlepage"
+             r"|tikzpicture|axis|lstlisting|verbatim)\*?")
 # Macros whose argument is structural text (captions, placeholders, notes), not running prose.
 STRUCTURAL_MACROS = {"caption": 1, "figplace": 4, "draftnote": 1, "label": 1, "includegraphics": 1,
                      "input": 1, "bibliography": 1, "texttt": 1, "url": 1,
@@ -137,6 +166,7 @@ def prose_of(text: str, marks: bool = False) -> str:
     return t
 
 
+
 # ---- word lists: English -------------------------------------------------
 CONNECTIVES = ("moreover", "furthermore", "additionally", "in addition", "notably",
                "consequently", "specifically", "overall", "meanwhile", "nevertheless", "thus",
@@ -144,9 +174,8 @@ CONNECTIVES = ("moreover", "furthermore", "additionally", "in addition", "notabl
                "in particular", "in other words", "that is,", "to this end", "in this way")
 BANNED = ("it is worth noting", "plays a crucial role", "plays a pivotal role",
           "delve into", "leverage", "in this section, we will", "aims to")
-# 17: defensive writing (style-rules.md section 3). Hedges count against a per-section budget and never stack in
-# one sentence; the other kinds are out wherever they occur, except that disclaimers and scope caveats belong in the
-# limitations section and "to the best of our knowledge" is allowed once. Regular expressions over lower-cased prose.
+# Defensive writing (style-rules.md section 3). Disclaimers and scope caveats belong in the limitations section, and
+# "to the best of our knowledge" is allowed once. Regular expressions over lower-cased prose.
 HEDGES = (r"\bmay\b", r"\bmight\b", r"\bpossibly\b", r"\bperhaps\b", r"\bpotentially\b", r"\bto (?:some|a certain) (?:extent|degree)\b",
           r"\brelatively\b", r"\barguably\b", r"\bsomewhat\b", r"\bpresumably\b", r"\bconceivably\b", r"\bseemingly\b",
           r"\b(?:appears?|seems?) to\b", r"\bwe (?:believe|feel|hope|suspect|speculate|think)\b")
@@ -198,7 +227,7 @@ COMMON_ACRONYMS = {"PPO", "GNN", "GAT", "GCN", "DRL", "RL", "VRP", "TSP", "JSSP"
                    "IRM", "DRO", "PAC", "NTK", "ODE", "SDE", "PDE", "IID", "ReLU", "GELU", "DQN", "SAC",
                    "TD", "MCTS", "DDPG", "TRPO", "MARL", "IRL", "BC", "MPC", "CQL", "IQL"}
 SUMMARY_TAIL = r"^(this|the proposed|our)\s+(design|approach|mechanism|strategy|scheme|framework|module)\s+(ensures|guarantees|enables|allows|makes)"
-# 30: obscure word -> what the field writes. Any word the venue corpus uses twice is allowed anyway.
+# Obscure word -> what the field writes. A word that the published papers of the baseline use is allowed.
 OBSCURE = {
     "elucidate": "explain", "delineate": "describe", "epitomize": "typify", "underpin": "support",
     "underpins": "supports", "salient": "main", "myriad": "many", "plethora": "many", "intricate": "complex",
@@ -224,8 +253,8 @@ OBSCURE = {
     "elegant": "(delete)", "noteworthy": "(delete)", "burgeoning": "growing", "ubiquitous": "common",
     "seminal": "early", "profound": "(delete)", "immense": "large", "vast": "large", "sheer": "(delete)",
 }
-# 30, the other end of the register: colloquial word or phrase -> the written form. Regular expressions over
-# lower-cased prose; a word the venue corpus uses twice is allowed anyway. Domain words that only sound
+# The other end of the register: colloquial word or phrase -> the written form. Regular expressions over
+# lower-cased prose; a word of the baseline papers is allowed. Domain words that only sound
 # informal (crew, shop, people) are not listed: they are terms in scheduling and human-factors papers.
 COLLOQUIAL = {
     r"a lot of|lots of|plenty of|tons of": "many / much",
@@ -247,12 +276,17 @@ ZH_COLLOQUIAL = ("好多", "一大堆", "搞清", "搞定", "弄清", "差不多
 ZH_OBSCURE = ("赋能", "抓手", "底层逻辑", "闭环", "颗粒度", "擘画", "彰显", "凸显", "阐释", "诠释", "赋予",
               "不可或缺", "举足轻重", "行之有效", "有力支撑", "深度融合", "全方位", "多维度", "层层递进",
               "应运而生", "蔚然成风", "纵观", "剖析", "探究")
-# 31: hyphen chains the field writes as fixed phrases, and prefix words the field writes solid
+# Hyphen chains the field writes as fixed phrases, and prefix words the field writes solid
 HYPHEN_OK = {"state-of-the-art", "end-to-end", "out-of-distribution", "out-of-the-box", "off-the-shelf",
              "one-to-one", "one-to-many", "many-to-one", "many-to-many", "peer-to-peer", "first-in-first-out",
              "first-come-first-served", "learning-to-rank", "learning-to-optimize", "in-the-loop",
              "nearest-neighbor-based", "hard-to-solve", "editor-in-chief", "proof-of-concept", "rule-of-thumb",
-             "trade-off", "worst-case", "best-of-n"}
+             # algorithms, queues and settings with an established name
+             "branch-and-bound", "branch-and-cut", "branch-and-price", "branch-and-price-and-cut", "cut-and-solve", "cut-and-branch", "relax-and-fix",
+             "fix-and-optimize", "ruin-and-recreate", "destroy-and-repair", "k-nearest-neighbor", "k-nearest-neighbors", "last-in-first-out",
+             "first-come-first-serve", "just-in-time", "make-to-order", "make-to-stock", "assemble-to-order", "engineer-to-order", "pick-up-and-delivery",
+             "vehicle-to-grid", "trial-and-error", "large-neighborhood-search", "learning-to-branch", "learning-to-search", "sequence-to-sequence",
+             "mixture-of-experts", "chain-of-thought", "bag-of-words", "human-in-the-loop", "text-to-image", "image-to-image", "point-to-point"}
 PREFIX_SOLID = {"nonlinear", "nonconvex", "nontrivial", "nonnegative", "nonzero", "nonstationary",
                 "nondeterministic", "nonuniform", "nonempty", "preprocessing", "preprocess", "subproblem",
                 "subproblems", "subset", "subsequence", "subgraph", "suboptimal", "subspace", "subtask", "subtasks",
@@ -266,7 +300,7 @@ CAMEL_OK = {"PyTorch", "TensorFlow", "GitHub", "OpenAI", "DeepMind", "LaTeX", "B
             "WordPiece", "ControlNet", "DreamBooth", "PointNet", "DeepWalk", "CodeLlama",
             # hardware, office and simulation products named in experimental setups
             "GeForce", "PowerPoint", "LibreOffice", "GitLab", "CatBoost", "AnyLogic", "FlexSim"}
-# 33: scaffolding openers
+# Scaffolding openers
 SUMMARY_OPENERS = ("in summary", "to summarize", "to sum up", "in conclusion", "taken together",
                    "in this section, we have", "we have shown that", "overall, this section", "all in all")
 ROADMAP_OPENERS = ("the remainder of this", "the rest of this", "this section is organized", "this paper is organized",
@@ -275,7 +309,7 @@ ZH_SUMMARY_OPENERS = ("综上", "总之", "总而言之", "总的来说", "本�
 ZH_ROADMAP_OPENERS = ("本文其余部分", "本节其余部分", "本文的组织", "本文结构安排", "下文安排")
 
 # ---- word lists: Chinese -------------------------------------------------
-# "值得注意的是" and "综上所述" are banned outright (item 16), so they do not also count against the budget of item 15
+# "值得注意的是" and "综上所述" are stock phrases, so they do not also count as connectives
 ZH_CONNECTIVES = ("此外", "而且", "另外", "首先", "其次", "最后", "总之", "与此同时")
 ZH_BANNED = ("值得注意的是", "综上所述", "旨在", "本文所提出的")
 ZH_HEDGES = (r"在?一定程度上", r"某种(?:程度|意义)上", r"或许", r"也许", r"大概(?!率)", r"似乎", r"或多或少",
@@ -297,15 +331,6 @@ ZH_DEFENSIVE = {
                           r"(?:由于|鉴于)(?:篇幅|精力)(?:所限|有限|限制|关系)", r"遗憾的是", r"不幸的是"),
     "novelty hedge": (r"据(?:我们|笔者|作者)所知", r"就(?:我们|笔者)所知"),
 }
-DEFENSIVE_ADVICE = {
-    "vague qualifier": "with no number, formula, reference or example in the sentence -- name the condition or leave [FACT NEEDED]",
-    "meta-comment": "-- state the point itself",
-    "pre-emptive defence": "-- give the evidence directly; a real weakness goes to the limitations section",
-    "disclaimer": "outside the limitations section -- state the boundary there as a checkable condition, or delete it",
-    "scope caveat": "outside the limitations section -- collect boundaries and future work in one place",
-    "apology or excuse": "-- drop the excuse, keep the pointer",
-    "novelty hedge": "-- keep it once, next to the priority claim it qualifies",
-}
 # where disclaimers and scope caveats belong: a section, subsection or \paragraph{} run-in heading with such a title
 # (or a file named that way); the abstract is where a novelty hedge may repeat the one in the body
 LIMIT_TITLE = re.compile(r"limit|conclu|discuss|future|threat|outlook|scope|局限|不足|结论|讨论|展望|未来|研究边界|适用范围", re.I)
@@ -317,30 +342,7 @@ ZH_GENERIC_VERBS = ("实现了", "有助于", "促进了", "提升了")
 ZH_ABSTRACT_NOUNS = ("框架", "范式", "策略", "模块", "体系")
 ZH_SUMMARY_TAIL = r"^(这一|该|上述)(设计|机制|做法|策略)(保证|确保|使得)"
 
-# ---- thresholds: built-in defaults, overridden by style_baseline.json ---
-TH_DEFAULT = dict(connectives=2, hedges=2, triplets=2, paragraph_leads=4, sent_cv_min=0.35,
-                  intensifier_per_k=3.0, generic_verb_per_k=6.0, abstract_noun_per_k=8.0,
-                  cluster=4, acronym_min_uses=10, self_acronyms=1,
-                  obscure=2, colloquial=2, so_clause_per_k=3.0, hyphen_per_k=25.0, paren_per_100=1.5, ie_eg=4,
-                  enum_groups=1, lists=1, proof_words=120, camel_names=1)
 
-
-def load_thresholds(baseline, notes: list[str]) -> dict:
-    """Built-in defaults, loosened/tightened by style_baseline.json (made by style_baseline.py)."""
-    TH = dict(TH_DEFAULT)
-    if baseline is not None and Path(baseline).exists():
-        base = json.loads(Path(baseline).read_text(encoding="utf-8"))
-        for k in ("intensifier_per_k", "generic_verb_per_k", "abstract_noun_per_k", "connectives"):
-            if k in base:
-                TH[k] = round(base[k] * 1.2, 2)
-        TH["connectives"] = max(1.0, TH["connectives"])           # the rule allows one or two per section: never below 1
-        if "sent_cv" in base:
-            TH["sent_cv_min"] = round(base["sent_cv"] * 0.8, 2)
-        TH["_vocab"] = set(base.get("vocabulary", []))          # words the venue itself uses: item 30 lets them pass
-        TH["_hyphenated"] = set(base.get("hyphenated", []))     # hyphen spellings the venue uses: item 31 lets them pass
-        notes.append(f"baseline: {Path(baseline).name} (published-paper thresholds, +/-20%)")
-    TH.setdefault("_vocab", set()); TH.setdefault("_hyphenated", set())
-    return TH
 
 
 def plain_to_texish(text: str) -> str:
@@ -387,67 +389,49 @@ def plain_to_texish(text: str) -> str:
     return t
 
 
-def run_style_checks(sources, style_sources=None, zh: bool = False, baseline=None, root=None,
-                     abstract_text=None, method_name: str | None = None, genre: str = "paper",
-                     display_style: str = "sentence"):
-    """Items 14-27 and 30-33 over `sources` (whole text: acronym budget, abstract) and `style_sources`
-    (per-file items; defaults to `sources`). Returns (problems, notes). `root` is where the
-    reverse outline is written (None: it is counted, not written). `abstract_text` lets check.py pass
-    the abstract it already parsed. `display_style` is sentence (a display is part of its sentence and
-    punctuated with it, the default) or cited (the house style of the manuscript skills: a numbered
-    display carries no closing punctuation, the sentence before it cites its number, and the text
-    after it starts a new sentence).
-    `genre` is paper, rebuttal or letter: in a response letter or a cover letter the concessions,
-    clarifications and courtesy phrases of item 17 are reported as notes, and scope statements are
-    not checked (answering a reviewer about scope is what such a letter is for)."""
-    ZH = zh
-    SOURCES = [Path(s) for s in sources]
-    STYLE_SOURCES = [Path(s) for s in style_sources] if style_sources is not None else SOURCES
-    ROOT = Path(root) if root is not None else None
-    problems: list[str] = []
-    notes: list[str] = []
-    TH = load_thresholds(baseline, notes)
-    outline: list[str] = []
-    novelty_hits: list[str] = []
+# ---- one source text ---------------------------------------------------------------------------------------------------
+class Text:
+    """A file, the prose in it, and what the checks found there."""
 
-    def read_src(p: Path) -> str:
-        t = p.read_text(encoding="utf-8")
-        return plain_to_texish(t) if p.suffix.lower() in {".md", ".txt"} else t
+    def __init__(self, path: Path, zh: bool):
+        self.path, self.name, self.zh = path, path.name, zh
+        t = path.read_text(encoding="utf-8")
+        self.raw = plain_to_texish(t) if path.suffix.lower() in {".md", ".txt"} else t
+        self.lines = self.raw.splitlines()
+        self.stripped = strip_comments(self.raw)
+        self.prose, self.marked = prose_of(self.raw), prose_of(self.raw, marks=True)
+        self.low = self.prose.lower()
+        self.units = len(re.findall(r"[\u4e00-\u9fff]" if zh else r"[A-Za-z]{2,}", self.prose))
+        self.sentences = self.spans(self.prose)
 
-
-    def sentences_of(text: str) -> list[str]:
-        parts = re.split(r"(?<=[。！？])" if ZH else r"(?<=[.!?])\s+", text)
-        return [s.strip() for s in parts if len(re.findall(r"\w", s)) >= (6 if ZH else 3)]
-
-
-    def length_of(sentence: str) -> int:
-        return len(re.findall(r"[\u4e00-\u9fff]", sentence)) if ZH else len(sentence.split())
-
-
-    def per_k(count: int, total: int) -> float:
-        return 1000.0 * count / max(total, 1)
-
-
-    def sentence_spans(text: str) -> list[tuple[int, int, str]]:
-        """(first line, last line, sentence) for every sentence of `text`, line numbers 1-based."""
+    def spans(self, text: str) -> list[tuple[int, int, str]]:
+        """(first line, last line, sentence) for every sentence of a text, line numbers 1-based."""
         out, start = [], 0
-        for m in list(re.finditer(r"(?<=[。！？])" if ZH else r"(?<=[.!?])\s+", text)) + [None]:
+        for m in list(re.finditer(r"(?<=[。！？])" if self.zh else r"(?<=[.!?])\s+", text)) + [None]:
             end = m.start() if m else len(text)
             seg = text[start:end]
             lead = len(seg) - len(seg.lstrip())
-            if len(re.findall(r"\w", seg)) >= (6 if ZH else 3):
+            if len(re.findall(r"\w", seg)) >= (6 if self.zh else 3):
                 a = text.count("\n", 0, start + lead) + 1
                 out.append((a, a + seg.strip().count("\n"), " ".join(seg.split())))
             start = m.end() if m else len(text)
         return out
 
+    def exempt(self, first: int, last: int | None = None) -> bool:
+        return any("style-exempt" in ln for ln in self.lines[first - 1:(last or first)])
 
-    def heading_regions(src_text: str, title: re.Pattern, env: str | None = None) -> set[int]:
-        """Line numbers under a heading whose title matches `title` -- a section or subsection runs to the next
-        heading at its level or above, a \\paragraph{} run-in heading to the next blank line -- and, with `env`,
-        the lines of every \\begin{env} ... \\end{env}."""
+    def find(self, pattern: str, text: str | None = None):
+        """(line, matched words) of a pattern in the lower-cased prose; a blank of the pattern matches a line break too."""
+        text = self.low if text is None else text
+        parts = re.split(r"(\(\?<[!=][^()]*\))", pattern)                            # a look-behind has a fixed width: its blanks stay
+        for m in re.finditer("".join(x if x.startswith("(?<") else x.replace(" ", r"\s+") for x in parts), text):
+            yield text.count("\n", 0, m.start()) + 1, " ".join(m.group(0).split())
+
+    def under(self, title: re.Pattern, env: str | None = None) -> set[int]:
+        """Line numbers under a heading whose title matches (a section runs to the next heading at its level or above, a run-in
+        heading to the next blank line) and, with `env`, inside that environment."""
         out, active, depth = set(), {}, 0
-        for i, ln in enumerate(strip_comments(src_text).split("\n"), 1):
+        for i, ln in enumerate(self.stripped.split("\n"), 1):
             m = re.search(r"\\(section|subsection|subsubsection|paragraph)\*?\{([^}]*)\}", ln)
             if m:
                 k = ("section", "subsection", "subsubsection", "paragraph").index(m.group(1))
@@ -462,516 +446,444 @@ def run_style_checks(sources, style_sources=None, zh: bool = False, baseline=Non
         return out
 
 
-    for src in STYLE_SOURCES:
-        raw = read_src(src)
-        raw_lines = raw.splitlines()
-        prose = prose_of(raw)
-        name = src.name
-        low = prose.lower()
-        sentences = sentences_of(prose)
-        n_units = sum(length_of(s) for s in sentences)          # words (en) or characters (zh)
+class Report:
+    """hits: check name -> [(place, detail)]; note: for the reader to judge. fail, look and range are filled in by judge()."""
 
-        # 14: prose semicolons (a "% style-exempt" comment on the line excuses it)
-        semi = "；" if ZH else ";"
-        for i, line in enumerate(prose.splitlines(), 1):
-            if semi in line:
-                orig = raw_lines[i - 1] if i <= len(raw_lines) else ""
-                if "style-exempt" not in orig:
-                    problems.append(f"prose semicolon at {name}:{i}")
+    def __init__(self):
+        self.hits: dict[str, list] = {name: [] for name in CHECKS}
+        self.note, self.fail, self.look, self.range = [], [], [], []
+        self.units, self.lengths, self.outline = 0, [], []
 
-        # 15: sentence-initial connectives
-        conns = ZH_CONNECTIVES if ZH else CONNECTIVES
-        hits = [s[:40] for s in sentences if s.lower().startswith(conns)]
-        if len(hits) > TH["connectives"]:
-            problems.append(f"{name}: {len(hits)} sentence-initial connectives "
-                            f"(budget {TH['connectives']}): {hits[:3]}")
+    def add(self, name: str, t: Text | None, line: int | None, detail: str = "", last: int | None = None) -> None:
+        if t is not None and line is not None and t.exempt(line, last):
+            return
+        self.hits[name].append((f"{t.name}:{line}" if t is not None and line else t.name if t is not None else "", detail))
 
-        # 16: banned stock phrases
-        for phrase in (ZH_BANNED if ZH else BANNED):
-            if phrase in low:
-                problems.append(f"{name}: banned phrase '{phrase}'")
 
-        # 17: defensive writing -- hedges within budget per section and never stacked in one sentence; every
-        # qualifier decidable; no meta-comments, pre-emptive defences or excuses; disclaimers and scope caveats only
-        # in the limitations section; "to the best of our knowledge" once outside the abstract (counted after the loop)
-        marked = prose_of(raw, marks=True)
-        mlines = marked.split("\n")
-        hedge_re = "|".join(ZH_HEDGES if ZH else HEDGES)
-        heads = [(0, "")] + [(i, m.group(1).strip()) for i, ln in enumerate(strip_comments(raw).split("\n"))
-                             for m in [re.search(r"\\section\*?\{([^}]*)\}", ln)] if m]
-        for k, (i0, title) in enumerate(heads):
-            i1 = heads[k + 1][0] if k + 1 < len(heads) else len(mlines)
-            block = [ml for n, ml in enumerate(mlines[i0:i1], i0) if n >= len(raw_lines) or "style-exempt" not in raw_lines[n]]
-            n_hedges = len(re.findall(hedge_re, " ".join(" ".join(block).split()).lower()))
-            if n_hedges > TH["hedges"]:
-                problems.append(f"{name}: {n_hedges} hedges" + (f" in section '{title}'" if title else "") +
-                                f" (budget {TH['hedges']}) -- narrow the claim and cite the number instead of softening it")
-        everywhere = set(range(1, len(mlines) + 1))
-        stem = Path(name).stem
-        limits = everywhere if LIMIT_TITLE.search(stem) else heading_regions(raw, LIMIT_TITLE)
-        abstract = everywhere if ABSTRACT_TITLE.search(stem) else heading_regions(raw, ABSTRACT_TITLE, "abstract")
-        letter = genre in ("rebuttal", "letter")
-        for a, b, s_ in sentence_spans(marked):
-            if any("style-exempt" in raw_lines[n - 1] for n in range(a, min(b, len(raw_lines)) + 1)):
-                continue
-            sl = " ".join(s_.replace(MARK_MATH.strip(), " ").replace(MARK_REF.strip(), " ").split()).lower()
-            shown = " ".join(s_.replace(MARK_MATH.strip(), "$..$").replace(MARK_REF.strip(), "[..]").split())
-            if ZH:
-                stacked = len(re.findall(hedge_re, sl)) >= 2
-            else:
-                stacked = bool(re.search(HEDGE_MODALS, sl) and re.search(HEDGE_SOFTENERS, sl)) or len(re.findall(HEDGE_SOFTENERS, sl)) >= 2
-            if stacked:
-                problems.append(f"{name}:{a} stacked hedge in: {shown[:40 if ZH else 60]}")
-            for kind, pats in (ZH_DEFENSIVE if ZH else DEFENSIVE).items():
-                hit = next((m for m in (re.search(p, sl) for p in pats) if m), None)
-                if not hit:
-                    continue
-                phrase = hit.group(0).strip(" ,，")
-                what = f"{name}:{a} {kind} '{phrase}' {DEFENSIVE_ADVICE[kind]}"
-                if kind == "novelty hedge":
-                    if a not in abstract:
-                        novelty_hits.append((f"{name}:{a}", phrase))
-                elif kind == "vague qualifier":
-                    if not ANCHOR.search(s_):
-                        problems.append(what)
-                elif kind in ("disclaimer", "scope caveat"):
-                    if letter:                              # a response letter discusses scope with the reviewer
-                        continue
-                    if a in limits:
-                        notes.append(f"{name}:{a} {kind} '{phrase}' inside the limitations section -- "
-                                     f"fine when it names a checkable condition")
-                    elif len(heads) > 1:
-                        problems.append(what)
-                    else:
-                        notes.append(what + " (no section headings in this file: it goes to the limitations section)")
-                elif letter:
-                    notes.append(f"{name}:{a} {kind} '{phrase}' -- a {genre} may keep it as courtesy or concession, once per answer")
-                else:
-                    problems.append(what)
+# ---- the checks: each one adds what it finds -----------------------------------------------------------------------------
+def punctuation(t: Text, r: Report) -> None:
+    semi, colon = ("；", "：") if t.zh else (";", ":")
+    # number ranges such as 20--50 are no dash, and neither is a range of references, Eqs.~\eqref{a}--\eqref{b}
+    ref = r"\\(?:eq|auto|page|name|sub|c|C)?ref\*?\{[^}]*\}"
+    ranged = prose_of(re.sub("(" + ref + r")([\s~]*--[\s~]*)(?=" + ref + ")", lambda m: m.group(1) + m.group(2).replace("--", "  "), t.raw))
+    for i, line in enumerate(t.prose.splitlines(), 1):
+        for _ in range(line.count(semi)):
+            r.add("semicolon", t, i)
+        body = line.rstrip().rstrip("\\").rstrip()                                  # a colon that ends the line introduces a display, a list or an algorithm
+        if colon in body[:-1] and not re.search(r"https?:|\d:\d", line):
+            r.add("colon", t, i)
+    for i, line in enumerate(ranged.splitlines(), 1):
+        if ("—" in line) if t.zh else (re.search(r"---|—|\s--\s|\s–\s", line)):
+            r.add("dash", t, i, " ".join(line.split())[:70])
 
-        # 19: colons inside a sentence (a colon that ends the line introduces a
-        # display block, list or algorithm and is fine)
-        colon = "：" if ZH else ":"
-        for i, line in enumerate(prose.splitlines(), 1):
-            if colon in line and "style-exempt" not in (raw_lines[i - 1] if i <= len(raw_lines) else ""):
-                stripped = line.rstrip().rstrip("\\").rstrip()
-                if stripped.endswith(colon):
-                    notes.append(f"{name}:{i} line-final colon (introducing a block) -- allowed")
-                elif not re.search(r"https?:|\d:\d", line):
-                    problems.append(f"mid-sentence colon at {name}:{i}")
 
-        # 20: dashes used as parentheticals (number ranges such as 20--50 are fine, and so is a range of
-        # references: Eqs.~\eqref{a}--\eqref{b} would otherwise read as " -- " once the macros are stripped)
-        ref = r"\\(?:eq|auto|page|name|sub|c|C)?ref\*?\{[^}]*\}"
-        ranged = re.sub("(" + ref + r")([\s~]*--[\s~]*)(?=" + ref + ")", lambda m: m.group(1) + m.group(2).replace("--", "  "), raw)
-        for i, line in enumerate(prose_of(ranged).splitlines(), 1):
-            if "style-exempt" in (raw_lines[i - 1] if i <= len(raw_lines) else ""):
-                continue
-            if ZH and ("——" in line or "—" in line):
-                problems.append(f"dash in prose at {name}:{i}")
-            if not ZH and (re.search(r"---|—", line) or re.search(r"\s--\s", line)):
-                problems.append(f"dash in prose at {name}:{i}")
-
-        # 21: emphasis inside sentences; run-in headings (\paragraph) within budget
-        bold_at = [i for i, line in enumerate(prose.splitlines(), 1) if "\\textbf{" in line]
-        for i in bold_at:
-            if "style-exempt" not in (raw_lines[i - 1] if i <= len(raw_lines) else ""):
-                problems.append(f"bold inside running text at {name}:{i} "
-                                f"(use \\paragraph{{}} for a run-in heading, no bold for emphasis)")
-        n_emph = len(re.findall(r"\\(?:emph|textit)\{", prose))
-        if n_emph > 1:
-            problems.append(f"{name}: {n_emph} italic emphases (budget 1: the first definition of a term)")
-        for blk in re.split(r"\\section\*?\{", strip_comments(raw)):
-            n_leads = len(re.findall(r"\\paragraph\{", blk))
-            if n_leads > TH["paragraph_leads"]:
-                title = blk.split("}", 1)[0][:20]
-                problems.append(f"{name}: {n_leads} run-in headings in section '{title}' (budget {TH['paragraph_leads']})")
-        if ZH:
-            for i, line in enumerate(strip_comments(raw).splitlines(), 1):
-                if re.match(r"\s*\\textbf\{[^}]{1,12}。\}", line):
-                    problems.append(f"bold run-in heading at {name}:{i} -- use \\paragraph{{}} instead")
-
-        # 23: sentence rhythm and triplet lists
-        lengths = [length_of(s) for s in sentences]
-        if len(lengths) >= 8:
-            cv = statistics.pstdev(lengths) / max(statistics.mean(lengths), 1)
-            if cv < TH["sent_cv_min"]:
-                problems.append(f"{name}: sentence lengths too uniform (CV {cv:.2f} < {TH['sent_cv_min']}) "
-                                f"-- vary long and short sentences")
-            else:
-                notes.append(f"{name}: sentence-length CV {cv:.2f}, mean {statistics.mean(lengths):.1f}")
-        if not ZH:
-            triplets = re.findall(r"\b\w+, \w+,? and \w+\b", prose)
-            if len(triplets) > TH["triplets"]:
-                problems.append(f"{name}: {len(triplets)} three-item lists (budget {TH['triplets']}): "
-                                f"{triplets[:2]}")
-
-        # 24: lexical density (per 1000 words / characters)
-        if ZH:
-            inten = sum(prose.count(w) for w in ZH_INTENSIFIERS)
-            gener = sum(prose.count(w) for w in ZH_GENERIC_VERBS)
-            abstr = sum(prose.count(w) for w in ZH_ABSTRACT_NOUNS)
-            if prose.count("本文所提出的") > 2:
-                problems.append(f"{name}: '本文所提出的' repeated {prose.count('本文所提出的')} times")
-        else:
-            inten = sum(len(re.findall(r"\b%s\b" % w, low)) for w in INTENSIFIERS)
-            gener = sum(len(re.findall(r"\b%s[sd]?\b" % w, low)) for w in GENERIC_VERBS)
-            abstr = sum(len(re.findall(r"\b%ss?\b" % w, low)) for w in ABSTRACT_NOUNS)
-            extra = len(re.findall(r"not only .{0,60} but also|\brespectively\b", low))
-            if extra > 2:
-                notes.append(f"{name}: {extra} 'not only/but also' or 'respectively' (limit 2)")
-        for label, cnt, key in (("intensifiers", inten, "intensifier_per_k"),
-                                ("generic verbs", gener, "generic_verb_per_k"),
-                                ("abstract nouns", abstr, "abstract_noun_per_k")):
-            rate = per_k(cnt, n_units)
-            if rate > TH[key] and cnt >= 3:
-                problems.append(f"{name}: {label} at {rate:.1f}/1000 (limit {TH[key]}) -- "
-                                f"replace with the specific action or the number")
-
-        # 25: paragraph specificity (method / experiment sections) and summary tails
-        lname = name.lower()
-        stripped = strip_comments(raw)
-        if "\\begin{document}" in stripped:
-            stripped = stripped[stripped.index("\\begin{document}"):]
-        # which paragraphs belong to a core (method / experiment / problem) section
-        core_titles = re.compile(r"方法|实验|问题|模型|method|experiment|result|problem", re.I)
-        chunks, section_core = re.split(r"(\\section\*?\{[^}]*\})", stripped), []
-        current = not ZH and any(k in lname for k in ("method", "experiment", "result", "problem"))
-        for c in chunks:
-            if c.startswith("\\section"):
-                current = bool(core_titles.search(c)); continue
-            section_core.append((c, current))
-        for chunk, is_core in section_core:
-            for p in re.split(r"\n\s*\n", chunk):
-                ptxt = prose_of(p)
-                if len(re.findall(r"[\u4e00-\u9fff]" if ZH else r"[A-Za-z]{3,}", ptxt)) < (60 if ZH else 30):
-                    continue
-                if "〔填写" in p or "\\draftnote" in p:
-                    continue
-                first = sentences_of(ptxt)[:1]
-                if first:
-                    outline.append(f"- ({name}) {first[0][:120]}")
-                if not is_core:
-                    continue
-                concrete = bool(re.search(r"\d", p) or re.search(r"\\(?:eq)?ref\{|\\cite|\$[^$]+\$", p)
-                                or re.search(r"例如|譬如|比如|for example|e\.g\.", p))
-                if not concrete:
-                    problems.append(f"{name}: paragraph with nothing concrete (no number, equation, "
-                                    f"table/figure reference, citation or example): '{ptxt.strip()[:50]}'")
-                last = sentences_of(ptxt)[-1:] if sentences_of(ptxt) else []
-                if last and re.match(ZH_SUMMARY_TAIL if ZH else SUMMARY_TAIL, last[0].strip(), re.I):
-                    problems.append(f"{name}: paragraph closes on a summary sentence: '{last[0][:60]}'")
-
-        # 26: citation clusters
-        for m in re.finditer(r"\\cite[a-z]*\*?(?:\[[^\]]*\])*\{([^}]+)\}", stripped):
-            keys = [k for k in m.group(1).split(",") if k.strip()]
-            if len(keys) > TH["cluster"]:
-                problems.append(f"{name}: citation cluster of {len(keys)} keys -- give each work one "
-                                f"specific sentence or cite the survey")
-
-    # 17 (whole manuscript): "to the best of our knowledge" once in the body, next to the priority claim it qualifies
-    if len(novelty_hits) > 1 and genre == "paper":
-        problems.append(f"novelty hedge '{novelty_hits[0][1]}' {len(novelty_hits)} times outside the abstract "
-                        f"({', '.join(w for w, _ in novelty_hits[:4])}) -- keep it once, next to the priority claim it "
-                        f"qualifies; let the related-work comparison carry the others")
-
-    # 18: naming budget -- acronyms and coined compound names (whole manuscript)
-    whole = strip_comments("\n".join(read_src(p) for p in SOURCES))
-    defs = re.findall(r"[（(]([A-Z][A-Za-z]{1,5})[)）]", whole)
-    seen: dict[str, int] = {}
-    for a in defs:
-        if a.upper() == a or a in COMMON_ACRONYMS:
-            seen.setdefault(a, 0)
-    for a in seen:
-        seen[a] = len(re.findall(r"(?<![A-Za-z])%s(?![A-Za-z])" % re.escape(a), whole)) - 1
-    self_made = {a: n for a, n in seen.items() if a not in COMMON_ACRONYMS}
-    notes.append("acronyms: " + ", ".join(f"{a}({n} uses)" for a, n in sorted(seen.items())) if seen else "acronyms: none")
-    if len(self_made) > TH["self_acronyms"]:
-        weak = [a for a, n in self_made.items() if n < TH["acronym_min_uses"]]
-        # one self-made acronym (the method's own name) is free; every further one must earn its keep
-        if len(self_made) - 1 > len(self_made) - 1 - len(weak) or len(weak) >= len(self_made):
-            problems.append(f"self-made acronyms {sorted(self_made)}: beyond the method's own name, an "
-                            f"acronym needs >= {TH['acronym_min_uses']} uses (weak: {weak})")
-    for a, n in seen.items():
-        if n <= 2:
-            notes.append(f"acronym {a} defined but used {n} times -- spell it out and drop it")
-    if ZH:
-        for m in sorted(set(re.findall(r"[\u4e00-\u9fff]{2,6}(?:感知|驱动|增强|自适应)[\u4e00-\u9fff]{0,4}(?:机制|模块|框架|策略|网络)", whole))):
-            problems.append(f"coined compound name: {m} -- name the mechanism with existing terms")
+def words(t: Text, r: Report, known: set) -> None:
+    """Connectives, stock phrases, density words and the register, both ways."""
+    for a, b, s in t.sentences:
+        if s.lower().startswith(ZH_CONNECTIVES if t.zh else CONNECTIVES):
+            r.add("connective", t, a, s[:36], b)
+    for phrase in ZH_BANNED if t.zh else BANNED:
+        for i, _ in t.find(re.escape(phrase).replace(r"\ ", " ")):
+            r.add("stock-phrase", t, i, phrase)
+    for name, listed, form in (("intensifier", ZH_INTENSIFIERS if t.zh else INTENSIFIERS, r"\b%s\b"), ("generic-verb", ZH_GENERIC_VERBS if t.zh else GENERIC_VERBS, r"\b%s[sd]?\b"),
+                               ("abstract-noun", ZH_ABSTRACT_NOUNS if t.zh else ABSTRACT_NOUNS, r"\b%ss?\b")):
+        for w in listed:
+            for i, _ in t.find(w if t.zh else form % w):
+                r.add(name, t, i, w)
+    if t.zh:
+        plain = {w: "" for w in ZH_OBSCURE}
+        loose = {re.escape(w): "" for w in ZH_COLLOQUIAL}
     else:
-        for m in sorted(set(re.findall(r"(?<![.!?]\s)(?<!\n)\b((?:[A-Z][a-z]+[- ]){2,}[A-Z][a-z]+)\b", whole))):
-            if any(w.lower() in NAME_ADJ for w in re.split(r"[- ]", m)):
-                problems.append(f"coined name with an effect adjective: '{m}' -- describe the mechanism, not its merit")
-            else:
-                notes.append(f"title-case compound '{m}' -- use lower case unless it is the method's name")
-        for m in sorted(set(re.findall(r"\b\w+-%s-\w+-%s\b|\b\w+-%s\s+\w+-%s\b" % (SUFFIX, SUFFIX, SUFFIX, SUFFIX), whole))):
-            problems.append(f"stacked modifier chain: '{m}'")
+        plain, loose = OBSCURE, {**COLLOQUIAL, CONTRACTION: "write it out"}
+    for w, better in plain.items():
+        if w not in known:
+            for i, _ in t.find(re.escape(w) if t.zh else r"(?<![A-Za-z])%s(?![A-Za-z])" % re.escape(w).replace(r"\ ", " ")):
+                r.add("obscure-word", t, i, w + (f" -> {better}" if better else ""))
+    for pat, better in loose.items():
+        for i, w in t.find(pat if t.zh or pat == CONTRACTION else r"(?<![A-Za-z-])(?:%s)(?![A-Za-z])" % pat):
+            if w not in known:
+                r.add("colloquial-word", t, i, w + (f" -> {better}" if better else ""))
+    if not t.zh:
+        for a, b, s in t.sentences:
+            if s.lower().startswith(COLLOQUIAL_OPENERS) and not s.lower().startswith("so far"):
+                r.add("colloquial-word", t, a, f"{s.split()[0]} (sentence-initial) -> therefore / in addition", b)
+        for i, _ in t.find(r", so (?!that\b|far\b|as\b|called\b)"):
+            r.add("so-clause", t, i)
 
-    # 22: the abstract is one paragraph
-    if ZH:                                                      # \section*{摘要} in LaTeX, a "摘要" heading in Markdown
-        m = re.search(r"\\section\*?\{\s*(?:中文)?摘\s*要\s*\}(.*?)"
-                      r"(?=\\vspace|(?:\\noindent\s*)?\\textbf\{关键词|^\s*关键词\s*[:：]|\\section|\Z)", whole, re.S | re.M)
-        abstract_text = m.group(1) if m else None
-    elif abstract_text is None:                                 # standalone use: find the abstract ourselves
-        m = re.search(r"\\begin\{abstract\}(.*?)\\end\{abstract\}", whole, re.S) or \
-            re.search(r"\\section\*?\{\s*abstract\s*\}(.*?)"
-                      r"(?=(?:\\noindent\s*)?\\textbf\{(?:keywords|key words|index terms)|^\s*(?:keywords|index terms)\s*[:：]|\\section|\Z)",
-                      whole, re.S | re.M | re.I)
-        abstract_text = m.group(1) if m else None
-    if abstract_text is not None:
-        inner = re.sub(r"^\s*\\noindent", "", abstract_text.strip())
-        if re.search(r"\n\s*\n", inner.strip()) or re.search(r"\\par(?![A-Za-z])", inner):
-            problems.append("abstract is broken into paragraphs -- a single paragraph, six sentences")
 
-    # 27: reverse outline for the logic pass
-    if outline and ROOT is None:
-        notes.append(f"reverse outline: {len(outline)} paragraphs, not written -- pass --outline-dir <folder> "
-                     f"to get reverse-outline.md (keep it out of the manuscript folder)")
-    elif outline:
-        ROOT.mkdir(parents=True, exist_ok=True)
-        out = (ROOT / ("reverse-outline-zh.md" if ZH else "reverse-outline.md"))
-        out.write_text("# Reverse outline (first sentence of every paragraph)\n\n" + "\n".join(outline) + "\n",
-                       encoding="utf-8")
-        notes.append(f"reverse outline: {out} ({len(outline)} paragraphs) -- read it top to bottom; "
-                     f"it must argue on its own")
-
-    # ---- 30-33: vocabulary, symbols & hyphens, proofs, scaffolding --------------
-    REL = r"=|\\le\b|\\leq\b|\\ge\b|\\geq\b|\\neq\b|\\equiv\b|\\subseteq\b|\\subset\b|(?<![<>\\])<(?![<])|(?<![<>\\])>(?![>])"
-    DISPLAY = r"\\begin\{(?:align|equation|gather|multline|eqnarray|alignat|flalign)\*?\}|\\\["
-    camel_seen: dict[str, int] = {}
-    for src in STYLE_SOURCES:
-        raw = read_src(src)
-        stripped = strip_comments(raw)
-        prose = prose_of(raw)
-        low = prose.lower()
-        name = src.name
-        sentences = sentences_of(prose)
-        n_words = len(re.findall(r"[A-Za-z]{2,}", prose)) if not ZH else len(re.findall(r"[\u4e00-\u9fff]", prose))
-
-        # 30: obscure vocabulary ------------------------------------------------
-        hits: list[str] = []
-        if ZH:
-            for w in ZH_OBSCURE:
-                c = prose.count(w)
-                if c:
-                    hits += [w] * c
-        else:
-            for w in OBSCURE:
-                if w in TH["_vocab"]:
-                    continue                                        # the venue writes it: allowed
-                c = len(re.findall(r"(?<![A-Za-z])%s(?![A-Za-z])" % re.escape(w), low))
-                if c:
-                    hits += [f"{w} -> {OBSCURE[w]}"] * c
-        if len(hits) > TH["obscure"]:
-            problems.append(f"{name}: {len(hits)} obscure words where the field writes a plain one: "
-                            f"{sorted(set(hits))[:6]}")
-        elif hits:
-            notes.append(f"{name}: obscure word(s) {sorted(set(hits))} -- prefer the field's usual word")
-        loose: list[str] = []                                       # the other end: colloquial words and contractions
-        if ZH:
-            loose = [w for w in ZH_COLLOQUIAL for _ in range(prose.count(w))]
-        else:
-            for pat, better in COLLOQUIAL.items():
-                for m in re.finditer(r"(?<![A-Za-z-])(?:%s)(?![A-Za-z])" % pat, low):
-                    word = m.group(0).strip()
-                    if word not in TH["_vocab"]:
-                        loose.append(f"{word} -> {better}")
-            loose += [f"{m.group(0)} -> write it out" for m in re.finditer(CONTRACTION, low)]
-            loose += [f"{s.split()[0]} (sentence-initial) -> therefore / in addition" for s in sentences
-                      if s.lower().startswith(COLLOQUIAL_OPENERS) and not s.lower().startswith("so far")]
-            n_so = len(re.findall(r", so (?!that\b|far\b|as\b|called\b)", low))
-            if n_so >= 5 and per_k(n_so, n_words) > TH["so_clause_per_k"]:
-                notes.append(f"{name}: {n_so} clauses joined by ', so' ({per_k(n_so, n_words):.1f} per 1000 words, limit "
-                             f"{TH['so_clause_per_k']}) -- write 'and therefore' or 'hence', or split the sentence")
-        if len(loose) > TH["colloquial"]:
-            problems.append(f"{name}: {len(loose)} colloquial words where a paper uses the written form: {sorted(set(loose))[:6]}")
-        elif loose:
-            notes.append(f"{name}: colloquial word(s) {sorted(set(loose))} -- use the written form")
-
-        # 31: symbols and hyphens -----------------------------------------------
-        keep_nl = lambda m: "\n" * m.group(0).count("\n")                          # line numbers must match the source
-        body_nd = re.sub(r"\\begin\{(%s)\}.*?\\end\{\1\}" % MATH_ENVS, keep_nl, stripped, flags=re.S)   # keep inline math
-        body_nd = re.sub(r"\$\$.*?\$\$|\\\[.*?\\\]", keep_nl, body_nd, flags=re.S)
-        for mac, n in STRUCTURAL_MACROS.items():                                     # captions, figure placeholders, notes are not prose
-            body_nd = strip_macro(body_nd, mac, n)
-        for i, line in enumerate(body_nd.splitlines(), 1):
-            exempt = "style-exempt" in line
-            if exempt:
+def defensive(t: Text, r: Report, genre: str) -> None:
+    """Hedges, and the six kinds of defensive writing (style-rules.md section 3)."""
+    flat = t.marked.lower()
+    for i, w in t.find("|".join(ZH_HEDGES if t.zh else HEDGES), flat):
+        r.add("hedge", t, i, w)
+    everywhere, stem = set(range(1, t.marked.count("\n") + 2)), Path(t.name).stem
+    limits = everywhere if LIMIT_TITLE.search(stem) else t.under(LIMIT_TITLE)
+    abstract = everywhere if ABSTRACT_TITLE.search(stem) else t.under(ABSTRACT_TITLE, "abstract")
+    sectioned, letter = re.search(r"\\section\*?\{", t.stripped), genre in ("rebuttal", "letter")
+    for a, b, s in t.spans(t.marked):
+        plain = " ".join(s.replace(MARK_MATH.strip(), " ").replace(MARK_REF.strip(), " ").split()).lower()
+        shown = " ".join(s.replace(MARK_MATH.strip(), "$..$").replace(MARK_REF.strip(), "[..]").split())
+        if (len(re.findall("|".join(ZH_HEDGES), plain)) >= 2) if t.zh else (
+                re.search(HEDGE_MODALS, plain) and re.search(HEDGE_SOFTENERS, plain) or len(re.findall(HEDGE_SOFTENERS, plain)) >= 2):
+            r.add("stacked-hedge", t, a, shown[:40 if t.zh else 60], b)
+        for kind, patterns in (ZH_DEFENSIVE if t.zh else DEFENSIVE).items():
+            hit = next((m for m in (re.search(p, plain) for p in patterns) if m), None)
+            if not hit:
                 continue
-            if re.search(r"[→⇒↑↓⇐⇔]", line) or re.search(r"\$\s*\\(?:to|rightarrow|Rightarrow|longrightarrow|uparrow|downarrow|nearrow|searrow)\s*\$", line):
-                problems.append(f"arrow standing in for words at {name}:{i} -- write 'leads to' / 'higher is better'")
-            if re.search(r"[×÷≈≤≥]", line) or re.search(r"(?<![\w$])[+\u2212]\d+(?:\.\d+)?\s*(?:\\?%|pp\b|points?\b)", line) \
-                    or re.search(r"\b\d+(?:\.\d+)?\s*[×x]\s*(?:faster|slower|fewer|more|larger|smaller|speed)", line) \
-                    or re.search(r"\$\s*\d+(?:\.\d+)?\s*\\times\s*\$", line):
-                problems.append(f"operator standing in for words at {name}:{i} -- 'three times faster', 'an increase of 2.1 points'")
-            if "±" in line and not re.search(r"\d\s*±\s*\d", line):
-                problems.append(f"'±' outside a mean±std pair at {name}:{i}")
-            if re.search(r"(?<!\d)~\s*\d", line):
-                notes.append(f"'~' for 'about' at {name}:{i} -- write 'about'")
-        # tables: direction arrows and +/- markers belong in the caption, not the cells
-        for m in re.finditer(r"\\begin\{(tabular\*?|tabularx|longtable)\}(.*?)\\end\{\1\}", stripped, re.S):
-            tbl = m.group(2)
-            line = stripped[: m.start()].count("\n") + 1
-            if re.search(r"[→⇒↑↓]|\\(?:uparrow|downarrow|nearrow|searrow|rightarrow)\b", tbl):
-                problems.append(f"{name}:{line} table uses arrow glyphs -- say 'lower is better' in the caption")
-            if re.search(r"\(\s*[+\u2212-]\s*\)|\+/[\u2212-]|(?<![\w$])[+\u2212]\d", tbl):
-                notes.append(f"{name}:{line} table carries +/- markers -- give the quantity its own column with a unit")
-        if ZH:                                                      # Chinese punctuation: curly quotes, full-width marks
-            src_lines = raw.splitlines()
-            for i, line in enumerate(prose.splitlines(), 1):
-                if "style-exempt" in (src_lines[i - 1] if i <= len(src_lines) else ""):
+            name, phrase = DEFENSIVE_NAME[kind], hit.group(0).strip(" ,，")
+            if name == "novelty-hedge":
+                if a not in abstract and genre == "paper":
+                    r.add(name, t, a, phrase, b)
+            elif name == "vague-qualifier":
+                if not ANCHOR.search(s):
+                    r.add(name, t, a, phrase, b)
+            elif name in ("disclaimer", "scope-caveat"):
+                if letter:                                                          # a response letter discusses scope with the reviewer
                     continue
-                if re.search(r'(?<!\\)"[^"\n]*[\u4e00-\u9fff][^"\n]*(?<!\\)"', line):
-                    problems.append(f"ASCII straight quotes around Chinese text at {name}:{i} -- use the curly quotes \u201c \u201d")
-                hw = re.search(r"(?<=[\u4e00-\u9fff])[ \t]*[,;:]|[,;:][ \t]*(?=[\u4e00-\u9fff])", line)
-                if hw:
-                    notes.append(f"half-width '{hw.group(0).strip()}' next to a Chinese character at {name}:{i} -- use the full-width mark")
-        if not ZH:
-            chains = [w for w in re.findall(r"\b[A-Za-z]+(?:-[A-Za-z]+){2,}\b", prose) if w.lower() not in HYPHEN_OK]
-            for w in sorted(set(chains)):
-                problems.append(f"{name}: hyphen chain '{w}' -- rewrite as a phrase or a defined term")
-            for m in re.finditer(r"\b(non|pre|re|sub|multi|co|semi|anti|inter|intra|post|over|under)-([a-z]{3,})\b", low):
-                hy, solid = m.group(0), m.group(1) + m.group(2)
-                if hy in TH["_hyphenated"]:
-                    continue
-                if solid in PREFIX_SOLID or solid in TH["_vocab"]:
-                    notes.append(f"{name}: '{hy}' -- the field writes '{solid}'")
-            n_hy = len(re.findall(r"\b[A-Za-z]+-[A-Za-z]+\b", prose))
-            if n_words >= 200 and per_k(n_hy, n_words) > TH["hyphen_per_k"]:
-                notes.append(f"{name}: {per_k(n_hy, n_words):.0f} hyphenated compounds per 1000 words (limit {TH['hyphen_per_k']})")
-            for cm in re.findall(r"(?<![\\\w])[A-Z][a-z]+(?:[A-Z][a-z]+)+\b", prose):      # not \MacroNames
-                if cm not in CAMEL_OK and cm != method_name:
-                    camel_seen[cm] = camel_seen.get(cm, 0) + 1
+                if a in limits:
+                    r.note.append(f"{t.name}:{a} {name} '{phrase}' inside the limitations -- fine when it names a checkable condition")
+                elif sectioned:
+                    r.add(name, t, a, phrase, b)
+                else:
+                    r.note.append(f"{t.name}:{a} {name} '{phrase}' (no headings in this file: it goes to the limitations section)")
+            elif letter:
+                r.note.append(f"{t.name}:{a} {name} '{phrase}' -- a {genre} may keep it as courtesy or concession, once per answer")
+            else:
+                r.add(name, t, a, phrase, b)
 
-        # 32: proofs and derivations ---------------------------------------------
-        for m in re.finditer(r"\\begin\{proof\}(.*?)\\end\{proof\}", stripped, re.S):
-            body = m.group(1)
-            line = stripped[: m.start()].count("\n") + 1
-            n_disp = len(re.findall(DISPLAY, body))
-            words = len(re.findall(r"[A-Za-z]{2,}", prose_of(body))) if not ZH else len(re.findall(r"[\u4e00-\u9fff]", prose_of(body)))
-            if words > TH["proof_words"] and n_disp == 0:
-                problems.append(f"{name}:{line} proof of {words} words with no displayed derivation -- "
-                                f"set the steps in an align environment, one step per line")
-            for im in re.finditer(r"\$([^$]+)\$", body):
-                if len(re.findall(REL, im.group(1))) >= 2:
-                    problems.append(f"{name}:{line} inline relation chain inside a proof: ${im.group(1)[:50]}$ -- one step per line in align")
-                    break
-        for im in re.finditer(r"\$([^$]+)\$", body_nd):
-            if len(re.findall(REL, im.group(1))) >= 3:
-                ln = body_nd[: im.start()].count("\n") + 1
-                problems.append(f"{name}:{ln} inline chain of {len(re.findall(REL, im.group(1)))} relations -- a derivation belongs in align, not in a sentence")
-        for m in re.finditer(r"\\begin\{(align|alignat|flalign|eqnarray|gather)\*?\}(.*?)\\end\{\1\*?\}", stripped, re.S):
-            blk = m.group(2)
-            if blk.count("\\\\") >= 2 and not re.search(r"\\label|\\text\{|&&|\\tag", blk):
-                notes.append(f"{name}:{stripped[: m.start()].count(chr(10)) + 1} {blk.count(chr(92) * 2) + 1}-line derivation with no step justification or label -- add \\text{{(by ...)}} or a label per step")
 
-        if display_style == "cited":                              # numbered displays, house style of the manuscript skills
-            numbered = r"\\begin\{(equation|align|alignat|flalign|gather|multline|eqnarray)\}(.*?)\\end\{\1\}"
-            cite = r"\\(?:eq|auto|c|C)?ref\*?\{([^}]*)\}"
-            for m in re.finditer(numbered, stripped, re.S):
-                line = stripped[: m.start()].count("\n") + 1
-                if "style-exempt" in (raw.splitlines() + [""] * line)[line - 1]:      # the \begin line carries the exemption
-                    continue
-                blk = re.sub(r"\\begin\{(cases|aligned|split|array|[pbvBV]?matrix)\}.*?\\end\{\1\}", "X", m.group(2), flags=re.S)
-                labels = set(re.findall(r"\\label\{([^}]*)\}", blk))
-                rows = [re.sub(r"\\(?:label\{[^}]*\}|nonumber\b|notag\b)|\s", "", r) for r in re.split(r"\\\\", blk)]
-                bad = next((r[-1] for r in rows if r and r[-1] in ",.;"), None)
-                if bad:
-                    problems.append(f"{name}:{line} numbered display ends a row with '{bad}' -- no punctuation after a numbered "
-                                    f"equation (the sentence before it ends with its number)")
-                before = stripped[: m.start()].rstrip()
-                para = before[before.rfind("\n\n") + 1:] if "\n\n" in before else before
-                lead = re.split(r"(?<=[.!?])\s+", para.strip())[-1] if para.strip() else ""
-                cited = {k.strip() for g in re.findall(cite, lead) for k in g.split(",")}
-                if labels and (not before.endswith(".") or not (cited & labels)):
-                    problems.append(f"{name}:{line} numbered display is not introduced by a complete sentence that cites it -- "
-                                    f"end the sentence before it with the number, e.g. 'is given by Eq.~\\eqref{{{sorted(labels)[0]}}}.'")
-                after = re.match(r"[ \t]*\n?[ \t]*(?:\\noindent\s*)?([a-z]+)", stripped[m.end():])
-                if after:
-                    problems.append(f"{name}:{line} the text after a numbered display continues its sentence ('{after.group(1)} ...') -- "
-                                    f"start a new sentence, e.g. 'In Eq.~\\eqref{{...}}, ...'")
+def emphasis(t: Text, r: Report) -> None:
+    legend = re.compile(r"\s*(?:\\(?:noindent|medskip|par|item)\b\s*)*\\textbf\{\s*(?:Extended Data|Supplementary|Fig|Table|Figure|图|表)")     # a legend's label is bold by convention
+    for i, line in enumerate(t.prose.splitlines(), 1):
+        if "\\textbf{" in line and not legend.match(line):
+            r.add("bold", t, i)
+        for _ in re.findall(r"\\(?:emph|textit)\{", line):
+            r.add("italic", t, i)
+    for i, line in enumerate(t.stripped.splitlines(), 1):
+        for _ in re.findall(r"\\paragraph\*?\{", line):
+            r.add("run-in-heading", t, i)
+        if t.zh and re.match(r"\s*\\textbf\{[^}]{1,12}。\}", line):
+            r.add("run-in-heading", t, i, "bold: use \\paragraph{}")
 
-        # 33: scaffolding ---------------------------------------------------------
-        groups = 0
-        if ZH:
-            groups += len(re.findall(r"（一）.*?（二）", prose, re.S)) + len(re.findall(r"（1）.*?（2）.*?（3）", prose, re.S))
-            groups += len(re.findall(r"首先.{0,200}?其次", prose, re.S))
+
+def paragraphs(t: Text, r: Report) -> None:
+    """Concrete content and closing sentences of method and results paragraphs, summaries, roadmaps, citation clusters, the outline."""
+    core_title = re.compile(r"方法|实验|问题|模型|method|experiment|result|problem", re.I)
+    text = t.stripped
+    offset = text.index("\\begin{document}") if "\\begin{document}" in text else 0
+    title, at = "", offset
+    core = not t.zh and any(k in t.name.lower() for k in ("method", "experiment", "result", "problem"))
+    for chunk in re.split(r"(\\section\*?\{[^}]*\})", text[offset:]):
+        if chunk.startswith("\\section"):
+            title, core = chunk.lower(), bool(core_title.search(chunk))
+            at += len(chunk)
+            continue
+        named = lambda *keys: any(k in title or k in t.name.lower() for k in keys)
+        start = at
+        for gap in list(re.finditer(r"\n\s*\n", chunk)) + [None]:
+            end = at + gap.start() if gap else at + len(chunk)
+            p = text[start:end]
+            line = text.count("\n", 0, start + len(p) - len(p.lstrip())) + 1
+            start = at + gap.end() if gap else end
+            body = prose_of(p)
+            head = body.strip()[:60].lower()
+            if head.startswith(ZH_SUMMARY_OPENERS if t.zh else SUMMARY_OPENERS) and not named("conclu", "discussion", "结论", "总结", "讨论"):
+                r.add("summary-paragraph", t, line, body.strip()[:50])
+            if head.startswith(ZH_ROADMAP_OPENERS if t.zh else ROADMAP_OPENERS) and not named("intro", "引言", "绪论"):
+                r.add("roadmap", t, line, body.strip()[:50])
+            if len(re.findall(r"[\u4e00-\u9fff]" if t.zh else r"[A-Za-z]{3,}", body)) < (60 if t.zh else 30) or "〔填写" in p or "\\draftnote" in p:
+                continue
+            inside = [s for _, _, s in t.spans(body)]
+            if inside:
+                r.outline.append(f"- ({t.name}) {inside[0][:120]}")
+            if core:
+                if not (re.search(r"\d", p) or re.search(r"\\(?:eq)?ref\{|\\cite|\$[^$]+\$", p) or re.search(r"例如|譬如|比如|for example|e\.g\.", p)):
+                    r.add("empty-paragraph", t, line, " ".join(body.split())[:50])
+                if inside and re.match(ZH_SUMMARY_TAIL if t.zh else SUMMARY_TAIL, inside[-1], re.I):
+                    r.add("summary-sentence", t, line, inside[-1][:60])
+        at += len(chunk)
+    for m in re.finditer(r"\\cite[a-z]*\*?(?:\[[^\]]*\])*\{([^}]+)\}", text):
+        n = len([k for k in m.group(1).split(",") if k.strip()])
+        if n > 4:
+            r.add("citation-cluster", t, text.count("\n", 0, m.start()) + 1, f"{n} works")
+
+
+def symbols(t: Text, r: Report, known: set) -> None:
+    """Glyphs in place of words, hyphens, Chinese punctuation."""
+    blank = lambda m: "\n" * m.group(0).count("\n")                                 # line numbers must match the source
+    body = re.sub(r"\\begin\{(%s)\}.*?\\end\{\1\}" % MATH_ENVS, blank, t.stripped, flags=re.S)
+    body = re.sub(r"\$\$.*?\$\$|\\\[.*?\\\]", blank, body, flags=re.S)
+    for macro, n in STRUCTURAL_MACROS.items():
+        body = strip_macro(body, macro, n)
+    for i, line in enumerate(body.splitlines(), 1):
+        if re.search(r"[→⇒↑↓⇐⇔]", line) or re.search(r"\$\s*\\(?:to|rightarrow|Rightarrow|longrightarrow|uparrow|downarrow|nearrow|searrow)\s*\$", line):
+            r.add("symbol-for-word", t, i, "arrow: 'leads to', 'higher is better'")
+        if (re.search(r"[×÷≈≤≥]", line) or re.search(r"(?<![\w$])[+\u2212]\d+(?:\.\d+)?\s*(?:\\?%|pp\b|points?\b)", line)
+                or re.search(r"\b\d+(?:\.\d+)?\s*[×x]\s*(?:faster|slower|fewer|more|larger|smaller|speed)", line) or re.search(r"\$\s*\d+(?:\.\d+)?\s*\\times\s*\$", line)
+                or "±" in line and not re.search(r"\d\s*±\s*\d", line) or re.search(r"(?<![\w.}\])])~\s*\d", line)):
+            r.add("symbol-for-word", t, i, "operator: 'three times faster', 'an increase of 2.1 points', 'about 40'")
+    for m in re.finditer(r"\\begin\{(tabular\*?|tabularx|longtable)\}(.*?)\\end\{\1\}", t.stripped, re.S):
+        if re.search(r"[→⇒↑↓]|\\(?:uparrow|downarrow|nearrow|searrow|rightarrow)\b", m.group(2)):
+            r.add("table-arrow", t, t.stripped.count("\n", 0, m.start()) + 1)
+    if t.zh:
+        for i, line in enumerate(t.prose.splitlines(), 1):
+            if re.search(r'(?<!\\)"[^"\n]*[\u4e00-\u9fff][^"\n]*(?<!\\)"', line):
+                r.add("straight-quotes", t, i)
+            half = re.search(r"(?<=[\u4e00-\u9fff])[ \t]*[,;:]|[,;:][ \t]*(?=[\u4e00-\u9fff])", line)
+            if half and not t.exempt(i):
+                r.note.append(f"{t.name}:{i} half-width '{half.group(0).strip()}' next to a Chinese character -- use the full-width mark")
+        return
+    for i, w in t.find(r"\b[a-z]+(?:-[a-z]+){2,}\b"):
+        if w not in HYPHEN_OK and w not in known:
+            r.add("hyphen-chain", t, i, w)
+    for i, w in t.find(r"\b[a-z]+-[a-z]+\b"):
+        r.add("compound", t, i, w)
+    for i, w in t.find(r"\b(?:non|pre|re|sub|multi|co|semi|anti|inter|intra|post|over|under)-[a-z]{3,}\b"):
+        solid = w.replace("-", "")
+        if solid in PREFIX_SOLID and w not in known and not t.exempt(i):
+            r.note.append(f"{t.name}:{i} '{w}' -- the field writes '{solid}'")
+    for i, line in enumerate(t.prose.splitlines(), 1):
+        for _ in re.findall(r"\((?!\s*\d{4}\))", line):
+            r.add("parenthesis", t, i)
+        for w in re.findall(r"\b(?:i\.e\.|e\.g\.|etc\.)", line.lower()):
+            r.add("abbreviation", t, i, w)
+
+
+def derivations(t: Text, r: Report, display_style: str) -> None:
+    """Proofs, relation chains and, in the cited style, the numbered displays."""
+    rel = r"=|\\le\b|\\leq\b|\\ge\b|\\geq\b|\\neq\b|\\equiv\b|\\subseteq\b|\\subset\b|(?<![<>\\])<(?![<])|(?<![<>\\])>(?![>])"
+    display = r"\\begin\{(?:align|equation|gather|multline|eqnarray|alignat|flalign)\*?\}|\\\["
+    s = t.stripped
+    row = lambda pos: s.count("\n", 0, pos) + 1
+    proofs = [(m.start(), m.end()) for m in re.finditer(r"\\begin\{proof\}.*?\\end\{proof\}", s, re.S)]
+    for a, b in proofs:
+        body = s[a:b]
+        n = len(re.findall(r"[\u4e00-\u9fff]" if t.zh else r"[A-Za-z]{2,}", prose_of(body)))
+        if n > 120 and not re.search(display, body):
+            r.add("prose-proof", t, row(a), f"{n} words, no displayed step")
+    flat = re.sub(r"\\begin\{(%s)\}.*?\\end\{\1\}" % MATH_ENVS, lambda m: re.sub(r"[^\n]", " ", m.group(0)), s, flags=re.S)
+    for m in re.finditer(r"\$([^$]+)\$", flat):
+        chain = len(re.findall(rel, m.group(1)))
+        if chain >= (2 if any(a <= m.start() < b for a, b in proofs) else 3):
+            r.add("relation-chain", t, row(m.start()), f"{chain} relations in ${' '.join(m.group(1).split())[:40]}$")
+    if display_style != "cited":
+        return
+    numbered = r"\\begin\{(equation|align|alignat|flalign|gather|multline|eqnarray)\}(.*?)\\end\{\1\}"
+    cite = r"\\(?:eq|auto|c|C)?ref\*?\{([^}]*)\}"
+    for m in re.finditer(numbered, s, re.S):
+        line = row(m.start())
+        blk = re.sub(r"\\begin\{(cases|aligned|split|array|[pbvBV]?matrix)\}.*?\\end\{\1\}", "X", m.group(2), flags=re.S)
+        labels = set(re.findall(r"\\label\{([^}]*)\}", blk))
+        rows = [re.sub(r"\\(?:label\{[^}]*\}|nonumber\b|notag\b)|\s", "", x) for x in re.split(r"\\\\", blk)]
+        bad = next((x[-1] for x in rows if x and x[-1] in ",.;"), None)
+        if bad:
+            r.add("display-form", t, line, f"a row ends with '{bad}': no punctuation after a numbered equation")
+        before = s[: m.start()].rstrip()
+        para = before[before.rfind("\n\n") + 1:] if "\n\n" in before else before
+        lead = re.split(r"(?<=[.!?])\s+", para.strip())[-1] if para.strip() else ""
+        cited = {k.strip() for g in re.findall(cite, lead) for k in g.split(",")}
+        if labels and (not before.endswith(".") or not (cited & labels)):
+            r.add("display-form", t, line, f"no complete sentence before it cites it: '... is given by Eq.~\\eqref{{{sorted(labels)[0]}}}.'")
+        after = re.match(r"[ \t]*\n?[ \t]*(?:\\noindent\s*)?([a-z]+)", s[m.end():])
+        if after:
+            r.add("display-form", t, line, f"the text after it goes on with '{after.group(1)} ...': start a new sentence")
+
+
+def scaffolding(t: Text, r: Report) -> None:
+    for pat, mode in ((r"（一）.*?（二）", 0), (r"（1）.*?（2）.*?（3）", 0), (r"首先.{0,200}?其次", 0)) if t.zh else (
+            (r"\(i\).*?\(ii\).*?\(iii\)", 1), (r"\(1\).{1,300}?\(2\).{1,300}?\(3\)", 1), (r"\b(?:first|firstly),.{1,400}?\b(?:second|secondly),", 1)):
+        text = t.low if mode else t.prose
+        for m in re.finditer(pat, text, re.S):
+            r.add("enumeration", t, text.count("\n", 0, m.start()) + 1)
+    for m in re.finditer(r"\\begin\{(?:itemize|enumerate)\}", t.stripped):
+        r.add("list", t, t.stripped.count("\n", 0, m.start()) + 1)
+    if not t.zh:
+        for i, w in t.find(r"\b[a-z]+, [a-z]+,? and [a-z]+\b"):
+            r.add("triplet", t, i, w)
+
+
+def naming(texts: list, r: Report, method_name: str | None) -> None:
+    """Acronyms and coined names over the whole text: a name counts once, wherever it stands."""
+    whole = "\n".join(t.stripped for t in texts)
+    zh = texts[0].zh
+    seen = {a: len(re.findall(r"(?<![A-Za-z])%s(?![A-Za-z])" % re.escape(a), whole)) - 1
+            for a in dict.fromkeys(re.findall(r"[（(]([A-Z][A-Za-z]{1,5})[)）]", whole))
+            if (a.upper() == a or a in COMMON_ACRONYMS) and not re.fullmatch(r"[IVX]+", a)}                                  # (II) is a number
+    if seen:
+        r.note.append("acronyms: " + ", ".join(f"{a} ({n} uses)" for a, n in sorted(seen.items())))
+    own = sorted((a for a in seen if a not in COMMON_ACRONYMS), key=lambda a: -seen[a])
+    for a in own[1:]:                                                               # the most used one is taken as the method's own name
+        if seen[a] < 10:
+            r.add("acronym", None, None, f"{a} ({seen[a]} uses)")
+    if zh:
+        for m in sorted(set(re.findall(r"[\u4e00-\u9fff]{2,6}(?:感知|驱动|增强|自适应)[\u4e00-\u9fff]{0,4}(?:机制|模块|框架|策略|网络)", whole))):
+            r.add("coined-name", None, None, m)
+        return
+    for m in sorted(set(re.findall(r"(?<![.!?]\s)(?<!\n)\b((?:[A-Z][a-z]+[- ]){2,}[A-Z][a-z]+)\b", whole))):
+        if any(w.lower() in NAME_ADJ for w in re.split(r"[- ]", m)):
+            r.add("coined-name", None, None, f"'{m}' praises itself")
+    for m in sorted(set(re.findall(r"\b\w+-%s-\w+-%s\b|\b\w+-%s\s+\w+-%s\b" % (SUFFIX, SUFFIX, SUFFIX, SUFFIX), whole))):
+        r.add("coined-name", None, None, f"'{m}' stacks modifiers")
+    camel = sorted({c for t in texts for c in re.findall(r"(?<![\\\w])[A-Z][a-z]+(?:[A-Z][a-z]+)+\b", t.prose) if c not in CAMEL_OK and c != method_name})
+    for c in camel if method_name else camel[1:]:
+        r.add("coined-name", None, None, f"'{c}' in CamelCase: only the method's own name is one")
+    if camel and not method_name:
+        r.note.append(f"CamelCase name '{camel[0]}' taken as the method's name; pass --method-name to confirm")
+
+
+def abstract_of(texts: list) -> str | None:
+    whole = "\n".join(t.stripped for t in texts)
+    if texts[0].zh:                                                                 # \section*{摘要} in LaTeX, a heading in Markdown
+        m = re.search(r"\\section\*?\{\s*(?:中文)?摘\s*要\s*\}(.*?)(?=\\vspace|(?:\\noindent\s*)?\\textbf\{关键词|^\s*关键词\s*[:：]|\\section|\Z)", whole, re.S | re.M)
+    else:
+        m = re.search(r"\\begin\{abstract\}(.*?)\\end\{abstract\}", whole, re.S) or re.search(
+            r"\\section\*?\{\s*abstract\s*\}(.*?)(?=(?:\\noindent\s*)?\\textbf\{(?:keywords|key words|index terms)|^\s*(?:keywords|index terms)\s*[:：]|\\section|\Z)",
+            whole, re.S | re.M | re.I)
+    return m.group(1) if m else None
+
+
+# ---- against the published range -----------------------------------------------------------------------------------------
+def load_baseline(given, zh: bool) -> dict:
+    """The range to compare with: a file, or a name in baselines/. {} for Chinese text: the limits are built in."""
+    if zh:
+        return {}
+    for path in ([Path(given), HERE / "baselines" / f"{given}.json"] if given else [HERE / "style_baseline.json", HERE / "baselines" / "general.json"]):
+        if path.is_file():
+            base = json.loads(path.read_text(encoding="utf-8"))
+            if "p90" not in base:
+                sys.exit(f"[FAIL] {path} was written by an older version: run style_baseline.py again")
+            return base
+    if given:
+        sys.exit(f"[FAIL] no baseline {given!r}: a file of style_baseline.py, or one of {', '.join(sorted(p.stem for p in (HERE / 'baselines').glob('*.json')))}")
+    return {}
+
+
+def judge(r: Report, base: dict, zh: bool, blocking: set) -> Report:
+    p90, median, unit = base.get("p90", {}), base.get("median", {}), "characters" if zh else "words"
+    who = f"{base['papers']} published papers" if base else ""
+    k = max(r.units, 1) / 1000
+    over = []
+    for name, (what, do) in CHECKS.items():
+        hits = r.hits[name]
+        if name in ("even-sentences", "sentence-length"):                           # two measures of the text, not counts
+            if len(r.lengths) >= (8 if name == "even-sentences" else 30):
+                mean = statistics.mean(r.lengths)
+                if name == "even-sentences":
+                    cv, low = statistics.pstdev(r.lengths) / max(mean, 1), base.get("sentence_cv", {}).get("p10", 0.35)
+                    if cv < low:
+                        over.append((low / max(cv, 0.01), f"{name}: the variation of the sentence length is {cv:.2f}; {'nine in ten of ' + who + ' have' if who else 'the limit is'} "
+                                                          f"{low:.2f} or more -- {do}", []))
+                    r.note.append(f"sentences of {mean:.1f} {unit} on average, variation {cv:.2f}")
+                elif "sentence_length" in base and not base["sentence_length"]["p10"] <= mean <= base["sentence_length"]["p90"]:
+                    low, high = base["sentence_length"]["p10"], base["sentence_length"]["p90"]
+                    over.append((max(low / mean, mean / high), f"{name}: {mean:.1f} words on average; eight in ten of {who} lie between {low:.1f} and {high:.1f} -- {do}", []))
+            continue
+        if not hits:
+            continue
+        places = [x for x in (f"{p}{'  ' + d if d else ''}".strip() for p, d in dict.fromkeys(hits)) if x]
+        if name in blocking:
+            r.fail += [f"{name}: {x} -- {what}: {do}" for x in places]
+            continue
+        limit = p90.get(name, 0.0) if base else ZH_LIMITS.get(name, 0.0)
+        rate, allowed = len(hits) / k, math.ceil(limit * k - 1e-9)
+        if len(hits) > allowed:
+            ref = f"; nine in ten of {who} have at most {limit:.1f}, the median {median.get(name, 0):.1f}" if base else f"; the limit is {limit:g}"
+            over.append((len(hits) / max(allowed, 0.5), f"{name}: {len(hits)} in {r.units:,} {unit}, {rate:.1f} per 1,000{ref} -- {what}: {do}", places))
         else:
-            groups += len(re.findall(r"\(i\).*?\(ii\).*?\(iii\)", low, re.S))
-            groups += len(re.findall(r"\(1\).{1,300}?\(2\).{1,300}?\(3\)", low, re.S))
-            groups += len(re.findall(r"\b(?:first|firstly),.{1,400}?\b(?:second|secondly),", low, re.S))
-        if groups > TH["enum_groups"]:
-            problems.append(f"{name}: {groups} enumerated sequences ((i)(ii)(iii) / First, Second, ...) -- "
-                            f"budget {TH['enum_groups']}; let the order of the sentences carry the structure")
-        sec_title = ""
-        for chunk in re.split(r"(\\section\*?\{[^}]*\})", stripped):
-            if chunk.startswith("\\section"):
-                sec_title = chunk.lower(); continue
-            in_intro = "intro" in sec_title or "intro" in name.lower() or "引言" in sec_title or "绪论" in sec_title
-            in_concl = any(k in sec_title or k in name.lower() for k in ("conclu", "discussion", "结论", "总结", "讨论"))
-            for para in re.split(r"\n\s*\n", chunk):
-                ptxt = prose_of(para).strip()
-                if not ptxt:
-                    continue
-                head = ptxt[:60].lower()
-                if (head.startswith(ZH_SUMMARY_OPENERS if ZH else SUMMARY_OPENERS)) and not in_concl:
-                    problems.append(f"{name}: summary paragraph outside the conclusion: '{ptxt[:50]}'")
-                if (head.startswith(ZH_ROADMAP_OPENERS if ZH else ROADMAP_OPENERS)) and not in_intro:
-                    problems.append(f"{name}: roadmap paragraph outside the introduction: '{ptxt[:50]}'")
-        if not ZH and n_words >= 100:
-            parens = len(re.findall(r"\((?!\s*\d{4}\))", prose))
-            if 100.0 * parens / n_words > TH["paren_per_100"]:
-                notes.append(f"{name}: {parens} parentheticals in {n_words} words -- cut asides or make them sentences")
-            ie = len(re.findall(r"\b(?:i\.e\.|e\.g\.|etc\.)", low))
-            if ie > TH["ie_eg"]:
-                notes.append(f"{name}: {ie} i.e./e.g./etc. (limit {TH['ie_eg']}) -- say 'for example' or name the thing")
-        n_lists = len(re.findall(r"\\begin\{(?:itemize|enumerate)\}", stripped))
-        if n_lists > TH["lists"]:
-            notes.append(f"{name}: {n_lists} bullet lists in running text -- prose sections carry structure in sentences")
-    if len(camel_seen) > TH["camel_names"]:
-        problems.append(f"CamelCase coined names {sorted(camel_seen)} -- only the method's own name may be one "
-                        f"(pass --method-name); the rest are ordinary terms in lower case")
-    elif camel_seen and method_name:
-        notes.append(f"CamelCase name {sorted(camel_seen)} besides the method's name {method_name!r}: fine for a product or "
-                     f"a data set, lower case for a mechanism of the paper")
-    elif camel_seen:
-        notes.append(f"CamelCase name {sorted(camel_seen)} taken as the method's name; pass --method-name to confirm")
+            r.range.append(f"{name} {rate:.1f} (to {limit:.1f})")
+    r.look = [(head, places) for _, head, places in sorted(over, key=lambda x: -x[0])]
+    return r
 
-    return problems, notes
+
+def review(sources, zh: bool = False, baseline=None, outline_dir=None, abstract: str | None = None, method_name: str | None = None,
+           genre: str = "paper", display_style: str = "sentence") -> Report:
+    """All checks over `sources`, judged against the published range. `abstract` passes the abstract that check.py has parsed already.
+    genre: in a rebuttal or a letter, concessions and courtesy phrases are notes, and scope is not checked. display_style: sentence (a
+    display is part of its sentence) or cited (a numbered display carries no punctuation, the sentence before it cites its number)."""
+    base = load_baseline(baseline, zh)
+    known = set(base.get("known", []))
+    texts, r = [Text(Path(p), zh) for p in sources], Report()
+    for t in texts:
+        r.units += t.units
+        r.lengths += [len(re.findall(r"[\u4e00-\u9fff]", s)) if zh else len(s.split()) for _, _, s in t.sentences]
+        punctuation(t, r)
+        words(t, r, known)
+        defensive(t, r, genre)
+        emphasis(t, r)
+        paragraphs(t, r)
+        symbols(t, r, known)
+        derivations(t, r, display_style)
+        scaffolding(t, r)
+    naming(texts, r, method_name)
+    r.hits["novelty-hedge"] = r.hits["novelty-hedge"] if len(r.hits["novelty-hedge"]) > 1 else []
+    text = abstract if abstract is not None else abstract_of(texts)
+    if text is not None:
+        inner = re.sub(r"^\s*\\noindent", "", text.strip()).strip()
+        if re.search(r"\n\s*\n", inner) or re.search(r"\\par(?![A-Za-z])", inner):
+            r.add("abstract-paragraphs", None, None)
+    if r.outline and outline_dir is None:
+        r.note.append(f"reverse outline: {len(r.outline)} paragraphs, not written -- --outline-dir <folder> writes it (keep it out of the manuscript folder)")
+    elif r.outline:
+        out = Path(outline_dir) / ("reverse-outline-zh.md" if zh else "reverse-outline.md")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text("# Reverse outline (first sentence of every paragraph)\n\n" + "\n".join(r.outline) + "\n", encoding="utf-8")
+        r.note.append(f"reverse outline: {out} ({len(r.outline)} paragraphs) -- read it top to bottom; it must argue on its own")
+    return judge(r, base, zh, {"dash"} | ({"display-form"} if display_style == "cited" else set()))
 
 
 def looks_chinese(paths) -> bool:
     text = "".join(Path(p).read_text(encoding="utf-8", errors="replace") for p in paths)
-    cjk = len(re.findall(r"[\u4e00-\u9fff]", text))
-    return cjk > 0.3 * max(len(re.findall(r"[\u4e00-\u9fffA-Za-z]", text)), 1)
+    return len(re.findall(r"[\u4e00-\u9fff]", text)) > 0.3 * max(len(re.findall(r"[\u4e00-\u9fffA-Za-z]", text)), 1)
+
+
+def show_look(entry, everything: bool = False, indent: str = "           ") -> str:
+    """A `look` with its places: the first six, or all of them."""
+    head, places = entry
+    shown = places if everything else places[:6]
+    return "\n".join([head] + [indent + p for p in shown] + ([f"{indent}... and {len(places) - 6} more (--all)"] if len(places) > len(shown) else []))
+
+
+def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("files", nargs="*", type=Path, help=".tex, .md or .txt files, read as one text")
+    ap.add_argument("--zh", action="store_true", help="Chinese text (default: found by itself)")
+    ap.add_argument("--baseline", default=None, help="or, ml, general, or a file of style_baseline.py (default: style_baseline.json here, else general)")
+    ap.add_argument("--outline-dir", type=Path, default=None, help="write reverse-outline.md into this folder")
+    ap.add_argument("--method-name", default=None, help="the one CamelCase name allowed (the method's own name)")
+    ap.add_argument("--genre", choices=("paper", "rebuttal", "letter"), default="paper")
+    ap.add_argument("--display-style", choices=("sentence", "cited"), default="sentence")
+    ap.add_argument("--all", action="store_true", help="every place, not the first six")
+    ap.add_argument("--list", action="store_true", help="the checks by name")
+    a = ap.parse_args()
+    if a.list:
+        for name, (what, do) in CHECKS.items():
+            print(f"  {name:20} {what} -- {do}")
+        return 0
+    if not a.files:
+        ap.error("name at least one file")
+    zh = a.zh or looks_chinese(a.files)
+    r = review(a.files, zh=zh, baseline=a.baseline, outline_dir=a.outline_dir, method_name=a.method_name, genre=a.genre, display_style=a.display_style)
+    base = load_baseline(a.baseline, zh)
+    print(f"files   : {len(a.files)}, {r.units:,} {'characters' if zh else 'words'}" + ("" if a.genre == "paper" else f", {a.genre}"))
+    print(f"range   : {base['about'] if base else 'built-in limits, not measured on published papers'}")
+    for x in r.fail:
+        print(f"  FAIL   {x}")
+    for entry in r.look:
+        print(f"  look   {show_look(entry, a.all)}")
+    for x in r.note:
+        print(f"  note   {x}")
+    if r.range:
+        print("  range  " + ", ".join(r.range))
+    print()
+    if r.fail:
+        print(f"{len(r.fail)} place(s) break a rule of the author, {len(r.look)} habit(s) above the published range.")
+        return 1
+    print(f"no rule broken, {len(r.look)} habit(s) above the published range.")
+    return 0
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("files", nargs="+", type=Path, help=".tex / .md / .txt files; sections are checked one by one")
-    ap.add_argument("--zh", action="store_true", help="Chinese text (default: auto-detect)")
-    ap.add_argument("--baseline", type=Path, default=Path(__file__).resolve().parent / "style_baseline.json")
-    ap.add_argument("--outline-dir", type=Path, default=None,
-                    help="write reverse-outline.md into this folder (default: the outline is counted, not written)")
-    ap.add_argument("--method-name", default=None, help="the one CamelCase name allowed (the method's own name)")
-    ap.add_argument("--genre", choices=("paper", "rebuttal", "letter"), default="paper",
-                    help="rebuttal / letter: concessions and courtesy phrases are notes, scope statements are not checked")
-    ap.add_argument("--display-style", choices=("sentence", "cited"), default="sentence",
-                    help="cited: a numbered display carries no closing punctuation, follows a sentence that cites its "
-                         "number and is followed by a new sentence (item 32); sentence: displays are punctuated as part "
-                         "of their sentence (default)")
-    a = ap.parse_args()
-    zh = a.zh or looks_chinese(a.files)
-    problems, notes = run_style_checks(a.files, zh=zh, baseline=a.baseline,
-                                       root=a.outline_dir, method_name=a.method_name,
-                                       genre=a.genre, display_style=a.display_style)
-    print(f"files   : {len(a.files)}" + (" (zh)" if zh else "") + ("" if a.genre == "paper" else f" ({a.genre})"))
-    for n in notes:
-        print(f"  note   {n}")
-    for p in problems:
-        print(f"  FAIL   {p}")
-    print()
-    if problems:
-        print(f"{len(problems)} problem(s) found.")
-        sys.exit(1)
-    print("all style checks passed.")
+    sys.exit(main())
