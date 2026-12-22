@@ -1,20 +1,15 @@
 #!/usr/bin/env python3
-"""Self-test for stylecheck.py and style_baseline.py, which live as code blocks in
-paper-polish/references/stylecheck.md.
+"""Self-test for paper-polish/scripts/stylecheck.py and style_baseline.py.
 
-    python tests/run_fixtures.py                 # extract both scripts to a temp folder and run the fixtures
-    python tests/run_fixtures.py --extract DIR   # only write stylecheck.py and style_baseline.py into DIR
+    python tests/run_fixtures.py
 
 Planted fixtures must raise every listed finding, the listed number of FAILs, and none of
 the listed false alarms; clean fixtures must pass. A key may carry command-line arguments
 after the file name ("en-rebuttal.md --genre rebuttal"), so one fixture can be checked
-under two genres. Run it after every change to the scripts, once the new code is back in
-stylecheck.md. Exit code 1 on any mismatch.
+under two genres. Run it after every change to the scripts. Exit code 1 on any mismatch.
 """
 from __future__ import annotations
 
-import argparse
-import ast
 import json
 import re
 import subprocess
@@ -23,7 +18,7 @@ import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-DOC = REPO / "paper-polish" / "references" / "stylecheck.md"
+SCRIPTS = REPO / "paper-polish" / "scripts"
 FIX = Path(__file__).resolve().parent / "fixtures"
 
 # fixture [arguments] -> (number of FAIL lines, patterns that must each match a line, patterns that must match none)
@@ -135,35 +130,11 @@ EXPECT = {
 }
 
 
-def extract(dest: Path) -> list[Path]:
-    md = DOC.read_text(encoding="utf-8")
-    out = []
-    for name in ("stylecheck.py", "style_baseline.py"):
-        m = re.search(r"^## " + re.escape(name) + r"[^\n]*\n\n`{3}python\n(.*?)\n`{3}\n", md, re.S | re.M)
-        if not m:
-            raise SystemExit(f"no code block for {name} in {DOC}")
-        src = m.group(1) + "\n"
-        if "`" * 3 in src:
-            raise SystemExit(f"{name}: three backticks in a row would cut the code block in stylecheck.md")
-        ast.parse(src)
-        dest.mkdir(parents=True, exist_ok=True)
-        (dest / name).write_text(src, encoding="utf-8")
-        out.append(dest / name)
-    return out
-
-
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--extract", type=Path, default=None, help="write the two scripts into this folder and stop")
-    a = ap.parse_args()
-    if a.extract is not None:
-        for p in extract(a.extract):
-            print(f"written {p}")
-        return 0
     bad = 0
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
-        check, baseline = extract(tmp / "scripts")
+        check, baseline = SCRIPTS / "stylecheck.py", SCRIPTS / "style_baseline.py"
         for key, (n_fail, must, never) in EXPECT.items():
             name, *extra = key.split()
             r = subprocess.run([sys.executable, str(check), str(FIX / name), *extra, "--baseline", str(tmp / "none.json"),
