@@ -1,12 +1,9 @@
 #!/usr/bin/env python3
-"""Self-test for paper-polish/scripts/stylecheck.py and style_baseline.py.
+"""Self-test for paper-polish/scripts/stylecheck.py and style_baseline.py: python tests/run_fixtures.py
 
-    python tests/run_fixtures.py
-
-Planted fixtures must raise every listed finding, the listed number of FAILs, and none of
-the listed false alarms; clean fixtures must pass. A key may carry command-line arguments
-after the file name ("en-rebuttal.md --genre rebuttal"), so one fixture can be checked
-under two genres. Run it after every change to the scripts. Exit code 1 on any mismatch.
+Every planted habit must be found under its name and at its line, and nothing may be found where a fixture keeps the legitimate
+form of it. Then the verdicts: only what the author decided fails, a habit is reported above the published range and only there,
+and a baseline measured by style_baseline.py is accepted back. Run it after every change to the scripts. Exit code 1 on any mismatch.
 """
 from __future__ import annotations
 
@@ -18,156 +15,123 @@ import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-SCRIPTS = REPO / "paper-polish" / "scripts"
-FIX = Path(__file__).resolve().parent / "fixtures"
+SCRIPTS, FIX = REPO / "paper-polish" / "scripts", Path(__file__).resolve().parent / "fixtures"
+sys.path.insert(0, str(SCRIPTS))
+import stylecheck as sc  # noqa: E402
 
-# fixture [arguments] -> (number of FAIL lines, patterns that must each match a line, patterns that must match none)
-EXPECT = {
-    "zh-planted.md": (6, [
-        r"FAIL   prose semicolon at zh-planted\.md:15$",                   # the semicolon after a literal %
-        r"FAIL .*paragraph with nothing concrete.*过滤器",                   # headings are sections: item 25 applies
-        r"FAIL   abstract is broken into paragraphs",
-        r"FAIL   ASCII straight quotes around Chinese text at zh-planted\.md:26",
-        r"FAIL .*summary paragraph outside the conclusion: '综上，过滤规则只依赖",
-        r"note   half-width ',' next to a Chinese character at zh-planted\.md:28",
-    ], [r"zh-planted\.md:(?:9|13|17|18|19|20)\b",                          # keywords, status line, table marker, table rows
-        r"summary paragraph outside the conclusion: '综上，过滤规则在三个基准"]),
-    "zh-clean.md": (0, [], [r"FAIL"]),
-    "zh-planted.tex": (2, [
-        r"FAIL .*banned phrase '值得注意的是'",
-        r"FAIL   ASCII straight quotes around Chinese text at zh-planted\.tex:7",
-        r"note   half-width ',' next to a Chinese character at zh-planted\.tex:7",
-    ], [r"zh-planted\.tex:(?:8|9)\b", r"sentence-initial connectives"]),
-    "en-planted.md": (6, [
-        r"FAIL   prose semicolon at en-planted\.md:19$",
-        r"FAIL   mid-sentence colon at en-planted\.md:33$",                # the colon inside a link text
-        r"FAIL .*paragraph with nothing concrete.*The filter compares",
-        r"FAIL   abstract is broken into paragraphs",
-        r"FAIL   en-planted\.md:23 table uses arrow glyphs",
-        r"FAIL .*summary paragraph outside the conclusion: 'In summary, the rule depends",
-    ], [r"dash in prose", r"en-planted\.md:(?:1|2|3|13|17|21)\b",          # front matter, keywords, quote, thematic break
-        r"summary paragraph outside the conclusion: 'In summary, the rule works"]),
-    "en-clean.md": (0, [], [r"FAIL"]),
-    "en-planted.tex": (15, [
-        r"FAIL   prose semicolon at en-planted\.tex:16$",
-        r"FAIL .*3 sentence-initial connectives",
-        r"FAIL .*banned phrase 'it is worth noting'",
-        r"FAIL .*6 hedges in section 'Method'", r"FAIL .*stacked hedge",
-        r"FAIL   mid-sentence colon at en-planted\.tex:19$",
-        r"FAIL   dash in prose at en-planted\.tex:20$",
-        r"FAIL   bold inside running text at en-planted\.tex:21",
-        r"FAIL .*paragraph with nothing concrete",
-        r"FAIL .*citation cluster of 5 keys",
-        r"FAIL   abstract is broken into paragraphs",
-        r"FAIL   operator standing in for words at en-planted\.tex:22",   # +2.1\% written the LaTeX way
-        r"FAIL .*hyphen chain 'gradient-alignment-based'",
-        r"FAIL   en-planted\.tex:30 proof of \d+ words with no displayed derivation",
-        r"FAIL .*summary paragraph outside the conclusion",
-        r"note .*obscure word\(s\) \['myriad -> many'\]",                  # one phrase, one hit
-        r"note   CamelCase name \['GradSieve'\]",                           # HumanEval and HuggingFace are known names
-    ], [r"self-made acronyms", r"roadmap paragraph"]),                     # BERT and RAG are standard acronyms
-    "en-clean.tex": (0, [], [r"FAIL"]),                                    # \partial in the abstract is not \par; the colons in
-                                                                           # \Cref{fig:conv,...} and \citep[..][..]{DBLP:conf/...} are not prose
-    # item 17, defensive writing: every kind once, and the legitimate forms next to them
-    "en-defensive.tex": (12, [
-        r"FAIL   en-defensive\.tex: 3 hedges in section 'Experiments' \(budget 2\)",
-        r"FAIL   en-defensive\.tex:10 meta-comment 'it should be noted'",
-        r"FAIL   en-defensive\.tex:11 pre-emptive defence 'one might argue'",
-        r"FAIL   en-defensive\.tex:12 disclaimer 'we do not claim' outside the limitations section",
-        r"FAIL   en-defensive\.tex:13 apology or excuse 'due to space limitations'",
-        r"FAIL   en-defensive\.tex:17 vague qualifier 'in some cases'",
-        r"FAIL   en-defensive\.tex:20 stacked hedge in: The cost could potentially grow",
-        r"FAIL   en-defensive\.tex:21 pre-emptive defence 'admittedly'",
-        r"FAIL   en-defensive\.tex:22 scope caveat 'beyond the scope of this paper' outside",
-        r"FAIL   en-defensive\.tex:30 apology or excuse 'unfortunately'",
-        r"FAIL   en-defensive\.tex:31 scope caveat 'leave larger models to future work'",
-        r"FAIL   novelty hedge 'to the best of our knowledge' 2 times outside the abstract \(en-defensive\.tex:9, en-defensive\.tex:23\)",
-        r"note   en-defensive\.tex:34 disclaimer 'we do not claim' inside the limitations section",
-        r"note   en-defensive\.tex:35 scope caveat 'beyond the scope of this paper' inside the limitations section",
-    ], [r"en-defensive\.tex:(?:4|18|19|24|27|28)\b",                        # abstract, named condition, anchored, exempt, two hedges
-        r"FAIL .*en-defensive\.tex:3[45]\b"]),                              # the limitations section
-    "zh-defensive.md": (10, [
-        r"FAIL   zh-defensive\.md:9 meta-comment '需要指出的是'",
-        r"FAIL   zh-defensive\.md:9 pre-emptive defence '有人可能会认为'",
-        r"FAIL   zh-defensive\.md:9 disclaimer '本文并不声称' outside the limitations section",
-        r"FAIL   zh-defensive\.md:9 apology or excuse '限于篇幅'",
-        r"FAIL   zh-defensive\.md:13 vague qualifier '在某些情况下'",
-        r"FAIL   zh-defensive\.md:13 stacked hedge in: 该方法可能在一定程度上",
-        r"FAIL   zh-defensive\.md:13 pre-emptive defence '诚然'",
-        r"FAIL   zh-defensive\.md:13 scope caveat '超出了本文的研究范围'",
-        r"FAIL   zh-defensive\.md:17 apology or excuse '遗憾的是'",
-        r"FAIL   zh-defensive\.md:17 scope caveat '留待今后'",
-        r"note   zh-defensive\.md:23 disclaimer '本文并不声称' inside the limitations section",
-    ], [r"novelty hedge",                                                    # once in the abstract, once in the body
-        r"\d+ hedges",                                                       # 尽可能 and 所有可能的 are not hedges
-        r"zh-defensive\.md:(?:5|19)\b", r"FAIL .*zh-defensive\.md:23\b"]),   # abstract, exempt line, limitations
-    "en-rebuttal.md": (8, [                                                  # a response letter checked as a paper
-        r"FAIL   en-rebuttal\.md:7 meta-comment 'we would like to clarify'",
-        r"FAIL   en-rebuttal\.md:8 disclaimer 'we acknowledge that'",
-        r"FAIL   en-rebuttal\.md:9 scope caveat 'beyond the scope of this paper'",
-        r"FAIL   en-rebuttal\.md:16 apology or excuse 'we apologize'",
-    ], [r"en-rebuttal\.md:5\b", r"\d+ hedges"]),                             # the quoted reviewer comment is not prose
-    # item 30, colloquial register: five hits against a budget of two; the reference range is no dash, GeForce no coined name
-    "en-register.tex": (1, [
-        r"FAIL   en-register\.tex: 5 colloquial words where a paper uses the written form",
-        r"'a lot of -> many / much'", r"\"can't -> write it out\"",
-    ], [r"dash in prose", r"CamelCase"]),
-    "en-register.tex --method-name RouteNet": (1, [r"FAIL   en-register\.tex: 5 colloquial words"], [r"dash in prose", r"CamelCase"]),
-    # item 32, numbered displays in the cited style: the second display breaks all three rules, the first none,
-    # and the unnumbered align* may stay inside its sentence
-    "en-display.tex --display-style cited": (3, [
-        r"FAIL   en-display\.tex:9 numbered display ends a row with ','",
-        r"FAIL   en-display\.tex:9 numbered display is not introduced by a complete sentence that cites it",
-        r"FAIL   en-display\.tex:9 the text after a numbered display continues its sentence \('where \.\.\.'\)",
-    ], [r"en-display\.tex:(?:5|15)\b"]),
-    "en-display.tex": (0, [], [r"FAIL"]),                                    # the default style punctuates displays with their sentence
-    "en-rebuttal.md --genre rebuttal": (2, [
-        r"FAIL   en-rebuttal\.md:17 stacked hedge",
-        r"FAIL   en-rebuttal\.md:17 vague qualifier 'in some cases'",
-        r"note   en-rebuttal\.md:7 meta-comment 'we would like to clarify' -- a rebuttal may keep it",
-        r"note   en-rebuttal\.md:16 apology or excuse 'we apologize' -- a rebuttal may keep it",
-    ], [r"we acknowledge that", r"beyond the scope"]),                       # scope is what the letter is about
+COUNTED = {"compound", "parenthesis"}                      # rates of ordinary things: no planted cases
+TEXT = {"even-sentences", "sentence-length"}               # measures of the whole text
+# fixture -> ({check: lines it must be found at, "" for a finding about the whole text}, lines that must stay clean, notes that must be there)
+HITS = {
+    "zh-planted.md": ({"semicolon": [15],                   # after a literal %
+                       "empty-paragraph": [24, 30],         # headings are sections, so the paragraph counts as method text
+                       "abstract-paragraphs": [""], "straight-quotes": [26], "summary-paragraph": [30]},
+                      [9, 13, 17, 18, 19, 20], [r"zh-planted\.md:28 half-width ','"]),        # keywords, status line, table marker, table rows
+    "zh-clean.md": ({}, [], []),
+    "zh-planted.tex": ({"stock-phrase": [10], "straight-quotes": [7]}, [8, 9], [r"zh-planted\.tex:7 half-width ','"]),
+    "zh-defensive.md": ({"hedge": [9, 13, 13, 17], "stacked-hedge": [13], "vague-qualifier": [13], "meta-comment": [9], "defence": [9, 13], "disclaimer": [9],
+                         "scope-caveat": [13, 17], "excuse": [9, 17]}, [5, 19, 23],           # abstract, exempt line, the limitations section
+                        [r"zh-defensive\.md:23 disclaimer '本文并不声称' inside the limitations"]),
+    "en-planted.md": ({"semicolon": [19], "colon": [33],    # the colon inside the text of a link
+                       "empty-paragraph": [29], "abstract-paragraphs": [""], "table-arrow": [23], "summary-paragraph": [31]},
+                      [1, 2, 3, 13, 17, 21], []),           # front matter, keywords, quotation, thematic break
+    "en-clean.md": ({}, [], []),
+    "en-planted.tex": ({"dash": [20], "semicolon": [16], "colon": [19], "connective": [15, 15, 15], "stock-phrase": [17], "hedge": [18] * 6, "stacked-hedge": [18],
+                        "bold": [21], "abstract-paragraphs": [""], "empty-paragraph": [25], "citation-cluster": [40],
+                        "obscure-word": [22],               # 'myriad of' is one phrase, one hit
+                        "colloquial-word": [15, 34], "symbol-for-word": [22],                  # +2.1\% written the LaTeX way
+                        "hyphen-chain": [23], "prose-proof": [30], "summary-paragraph": [28]},
+                       [], [r"CamelCase name 'GradSieve'", r"acronyms: BERT"]),                # HumanEval and HuggingFace are known names
+    "en-clean.tex": ({}, [], []),                           # \partial in the abstract is not \par; keys and labels are no prose
+    "en-defensive.tex": ({"hedge": [11, 20, 27, 28, 29], "stacked-hedge": [20], "vague-qualifier": [17], "meta-comment": [10], "defence": [11, 21], "disclaimer": [12],
+                          "scope-caveat": [22, 31], "excuse": [13, 30], "novelty-hedge": [9, 23], "colloquial-word": [16]},
+                         [4, 18, 19, 24, 34, 35],           # abstract, named condition, anchored, exempt, the limitations section
+                         [r"en-defensive\.tex:34 disclaimer 'we do not claim' inside", r"en-defensive\.tex:35 scope-caveat"]),
+    "en-display.tex --display-style cited": ({"display-form": [9, 9, 9]}, [5, 15], []),
+    "en-display.tex": ({}, [], []),                         # by default a display is part of its sentence
+    "en-rebuttal.md": ({"hedge": [17, 17], "stacked-hedge": [17], "vague-qualifier": [17], "meta-comment": [7], "defence": [9], "disclaimer": [8], "scope-caveat": [9],
+                        "excuse": [16, 16]}, [5], []),      # the quoted comment of the reviewer is no prose
+    "en-rebuttal.md --genre rebuttal": ({"hedge": [17, 17], "stacked-hedge": [17], "vague-qualifier": [17]}, [5, 8],
+                                        [r"en-rebuttal\.md:7 meta-comment 'we would like to clarify' -- a rebuttal may keep it", r"en-rebuttal\.md:16 excuse"]),
+    "en-register.tex --baseline none": ({"colloquial-word": 5}, [], []),                       # with no published usage to excuse them
+    "en-terms.tex": ({}, [], []),                           # branch-and-cut, Fig.~1, a drawing, (II), a bold legend: no habit
 }
 
 
+def options(extra: list) -> dict:
+    o = {extra[i].lstrip("-").replace("-", "_"): extra[i + 1] for i in range(0, len(extra), 2)}
+    if o.get("baseline") == "none":
+        o["baseline"] = BLANK
+    return o
+
+
+def cli(*args) -> tuple[int, str]:
+    r = subprocess.run([sys.executable, str(SCRIPTS / "stylecheck.py"), *map(str, args)], capture_output=True, text=True, encoding="utf-8")
+    return r.returncode, r.stdout + r.stderr
+
+
 def main() -> int:
-    bad = 0
+    global BLANK
+    bad, n = 0, 0
+
+    def result(name: str, errors: list) -> None:
+        nonlocal bad, n
+        n += 1
+        bad += bool(errors)
+        print(f"{'ok  ' if not errors else 'FAIL'}  {name}" + "".join(f"\n        {e}" for e in errors))
+
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
-        check, baseline = SCRIPTS / "stylecheck.py", SCRIPTS / "style_baseline.py"
-        for key, (n_fail, must, never) in EXPECT.items():
+        BLANK = tmp / "blank.json"
+        BLANK.write_text(json.dumps({"p90": {}, "papers": 0, "about": "nothing"}), encoding="utf-8")
+        for key, (want, clean, notes) in HITS.items():
             name, *extra = key.split()
-            r = subprocess.run([sys.executable, str(check), str(FIX / name), *extra, "--baseline", str(tmp / "none.json"),
-                                "--outline-dir", str(tmp / "outline")], capture_output=True, text=True)
-            lines = (r.stdout + r.stderr).splitlines()
-            fails = [ln for ln in lines if ln.startswith("  FAIL")]
-            errs = []
-            if len(fails) != n_fail:
-                errs.append(f"{len(fails)} FAIL lines, expected {n_fail}")
-            if (r.returncode != 0) != (n_fail > 0):
-                errs.append(f"exit code {r.returncode}")
-            errs += [f"missing: {p}" for p in must if not any(re.search(p, ln) for ln in lines)]
-            errs += [f"false alarm: {p}" for p in never if any(re.search(p, ln) for ln in lines)]
-            print(f"{'ok  ' if not errs else 'FAIL'}  {key}: {len(fails)} FAIL lines" + "".join(f"\n        {e}" for e in errs))
-            if errs:
-                print("\n".join("        | " + ln for ln in lines))
-            bad += bool(errs)
-        # the calibration script shares the checker's word lists and its output is accepted back by the checker
+            f = FIX / name
+            r = sc.review([f], zh=sc.looks_chinese([f]), **options(extra))
+            got = {k: [int(p.rsplit(":", 1)[1]) if ":" in p else "" for p, _ in v] for k, v in r.hits.items() if v and k not in COUNTED}
+            errors = [f"{k}: found at {got.get(k)}, planted at {v}" for k, v in want.items() if (len(got.get(k, [])) if isinstance(v, int) else got.get(k)) != v]
+            errors += [f"false alarm: {k} at {v}" for k, v in got.items() if k not in want]
+            errors += [f"false alarm: {k} at line {ln}" for k, v in got.items() for ln in v if ln in clean]
+            errors += [f"no note {p}" for p in notes if not any(re.search(p, x) for x in r.note)]
+            result(key, errors)
+
+        # the verdicts
+        dash = tmp / "dash.txt"
+        dash.write_text("The filter --- a single threshold --- keeps aligned samples and accuracy rises by 2.1 points in Table 2.\n", encoding="utf-8")
+        code, out = cli(dash)
+        result("a dash fails, whatever published papers do", [] if code == 1 and "FAIL   dash: dash.txt:1" in out else [out])
+        prose = ("The filter keeps the examples whose gradients agree with the reference gradient. It compares 64 examples in every step. " * 30).strip()
+        few, many = tmp / "few.txt", tmp / "many.txt"
+        few.write_text(prose + "\nThe rule is fast; it needs one pass.\n", encoding="utf-8")
+        many.write_text(prose + "\n" + "The rule is fast; it needs one pass.\n" * 9, encoding="utf-8")
+        (c1, o1), (c2, o2) = cli(few, "--baseline", "or"), cli(many, "--baseline", "or")
+        result("a semicolon inside the published range is counted, nine of them are reported, neither fails",
+               [] if c1 == c2 == 0 and "look   semicolon" not in o1 and "semicolon" in o1 and "look   semicolon: 9 in" in o2 else [o1, o2])
+        code, out = cli(few, "--baseline", "nowhere")
+        result("an unknown baseline is refused", [] if code == 1 and "no baseline 'nowhere'" in out else [out])
+        code, out = cli("--list")
+        result("--list names every check", [] if code == 0 and all(f"  {k} " in out for k in sc.CHECKS) else [out])
+
+        # the calibration tool: same counts as the checker, and its output is accepted back
         corpus = tmp / "corpus"
-        corpus.mkdir()
-        for name in ("en-clean.tex", "en-planted.tex"):
-            (corpus / name).write_text((FIX / name).read_text(encoding="utf-8"), encoding="utf-8")
-        out = tmp / "style_baseline.json"
-        r = subprocess.run([sys.executable, str(baseline), "--corpus", str(corpus), "--out", str(out)], capture_output=True, text=True)
-        ok = r.returncode == 0 and out.exists() and {"connectives", "sent_cv", "vocabulary", "hyphenated"} <= set(json.loads(out.read_text(encoding="utf-8")))
-        one = tmp / "one-connective.txt"
-        one.write_text("Moreover, the filter keeps aligned samples and accuracy rises by 2.1 points in Table 2.\n", encoding="utf-8")
-        r2 = subprocess.run([sys.executable, str(check), str(one), "--baseline", str(out), "--outline-dir", str(tmp / "outline")],
-                            capture_output=True, text=True)
-        ok2 = r2.returncode == 0 and "baseline: style_baseline.json" in r2.stdout   # a calibrated budget never drops below one
-        print(f"{'ok  ' if ok and ok2 else 'FAIL'}  style_baseline.py writes a baseline the checker loads; one connective stays within budget")
-        bad += not (ok and ok2)
-    print(f"\n{len(EXPECT) + 1 - bad} of {len(EXPECT) + 1} passed.")
+        (corpus / "paper3").mkdir(parents=True)
+        body = "\\documentclass{article}\\begin{document}\n" + (prose + " Moreover, the multi-agent variant is used; a lot of runs agree.\n\n") * 6 + "\\end{document}\n"
+        for k in (1, 2):
+            (corpus / f"paper{k}.tex").write_text(body, encoding="utf-8")
+        (corpus / "paper3" / "main.tex").write_text(body.replace("Moreover, ", "\\input{part}"), encoding="utf-8")
+        (corpus / "paper3" / "part.tex").write_text("Furthermore, ", encoding="utf-8")
+        made = tmp / "style_baseline.json"
+        r = subprocess.run([sys.executable, str(SCRIPTS / "style_baseline.py"), "--corpus", str(corpus), "--out", str(made), "--about", "three toy papers"],
+                           capture_output=True, text=True, encoding="utf-8")
+        base = json.loads(made.read_text(encoding="utf-8")) if made.exists() else {}
+        code, out = cli(few, "--baseline", made)
+        result("style_baseline.py measures files and folders, and the checker takes its file",
+               [] if r.returncode == 0 and base.get("papers") == 3 and base["p90"]["semicolon"] > 0 and base["p90"]["connective"] > 0 and {"a lot of", "multi-agent"} <= set(base["known"])
+               and code == 0 and "three toy papers" in out else [r.stdout + r.stderr, str(base)[:300], out])
+        shipped = {p.stem: json.loads(p.read_text(encoding="utf-8")) for p in (SCRIPTS / "baselines").glob("*.json")}
+        result("the shipped baselines cover every check", [f"{k}: {sorted(set(sc.CHECKS) - set(v['p90']) - TEXT)}" for k, v in shipped.items()
+                                                          if set(sc.CHECKS) - set(v["p90"]) != TEXT] or ([] if set(shipped) == {"or", "ml", "general"} else [str(set(shipped))]))
+    print(f"\n{n - bad} of {n} passed.")
     return 1 if bad else 0
 
 
