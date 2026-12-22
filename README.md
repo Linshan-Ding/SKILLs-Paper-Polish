@@ -28,10 +28,11 @@ SKILLs-Paper-Polish/
 ├── tests/                                # 检查脚本的自测：run_fixtures.py + 十二个埋错 / 干净样例（不随技能安装）
 └── paper-polish/
     ├── SKILL.md                          # 决策层：模式、不变量、体裁规则、流程、自检
+    ├── scripts/                          # stylecheck.py（18 项文体机检）、style_baseline.py（语料校准），直接运行
     └── references/
         ├── style-rules.md                # 学术文体与去 AI 痕迹规范全文（表层 / 深层 / 反防御性写作九种形态 / 中文条款）
         ├── style-rewrite-examples.md     # 改写对照正例库
-        ├── stylecheck.md                 # stylecheck.py（18 项文体机检）+ style_baseline.py（语料校准）+ 阈值表
+        ├── stylecheck.md                 # 两个脚本的用法、读法与阈值表
         └── polish-protocol.md            # 交付格式：改动清单、diff、机检对比、待补事实占位、防御性写作的修正流程、示例
 ```
 
@@ -46,16 +47,13 @@ SKILLs-Paper-Polish/
 - "把这封回复信的文风统一一下" → 润色模式，按回复信体裁豁免礼节句式
 - "这一节对冲太多，免责声明到处都是，读起来没底气" → 去防御性写作模式
 
-机检单独可用。两个脚本以 Markdown 代码块形式放在 `paper-polish/references/stylecheck.md` 里，仓库里没有
-单独的 `.py` 文件：技能生成工程时把它们写到项目的 `paper_assets/scripts/` 下；想直接用，先把两个代码块存成
-`stylecheck.py` 与 `style_baseline.py`（放在同一目录），再运行：
+机检单独可用，两个脚本在 `paper-polish/scripts/`：
 
 ```
-python tests/run_fixtures.py --extract .     # 在本仓库的检出里：把两个脚本写到当前目录
-python stylecheck.py sections/*.tex
-python stylecheck.py draft.md
-python stylecheck.py response.md --genre rebuttal   # 回复信；cover letter 用 --genre letter
-python stylecheck.py --help
+python paper-polish/scripts/stylecheck.py sections/*.tex
+python paper-polish/scripts/stylecheck.py draft.md
+python paper-polish/scripts/stylecheck.py response.md --genre rebuttal   # 回复信；cover letter 用 --genre letter
+python paper-polish/scripts/stylecheck.py --help
 ```
 
 Markdown 的标题按节处理，表格、`>` 引用块、代码与 HTML 注释不计入正文，字面的 `%` 不再吞掉该行其后的内容。

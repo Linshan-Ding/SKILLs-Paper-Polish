@@ -89,7 +89,9 @@ claim 强度的一律交作者，迁移只把整句移进局限节、不改意�
 | cover letter | 首末段礼节句的标点与加粗；期刊名斜体；Harvard 多引文列表的分号（加 `% style-exempt`）；机检加 `--genre letter`，项 17 同上 | 其余与正文同标准 |
 | 中文文本 | 无 | 标点与词表自动切换为中文：不用"——"与句中"："，引号与汉字旁的逗号、分号、冒号用全角，不造"××感知/××驱动"式新词，"可能/或许"不堆叠 |
 
-## 机检：`stylecheck.py`（实现与阈值见 `references/stylecheck.md`）
+## 机检：`scripts/stylecheck.py`（读法与阈值见 `references/stylecheck.md`）
+
+脚本就在本技能的 `scripts/` 下，直接运行；下面命令里的 `stylecheck.py` 写成它的实际路径。
 
 ```
 python stylecheck.py sections/*.tex                 # LaTeX 分节文件

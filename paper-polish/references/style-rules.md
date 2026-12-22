@@ -1,7 +1,7 @@
 # 学术文体与去 AI 痕迹规范（规则全文）
 
 本文件是 `paper-polish` 的规则正本，也是 `opt-paper-*` / `ml-paper-*` 两组写稿、回复信、投稿包技能引用的
-同一份规则。模式与交付格式在 SKILL.md；正例库在 `style-rewrite-examples.md`；机检实现在 `stylecheck.md`。
+同一份规则。模式与交付格式在 SKILL.md；正例库在 `style-rewrite-examples.md`；机检脚本是 `scripts/stylecheck.py`，读法在 `stylecheck.md`。
 条款后括号里的数字是 `stylecheck.py` 的项号。
 
 顶刊评审对文体敏感，机器写作的默认习惯会显著降低稿件可信度。它有两层。**表层**是标点与词汇指纹：
@@ -239,7 +239,7 @@ Scope，或含"局限、不足、结论、讨论、展望、未来、研究边�
 
 ## 4. 机检、校准与豁免
 
-- **机检**：`stylecheck.py` 项 14–27、30–33（实现与阈值表见 `stylecheck.md`）。无脚本时的 grep 粗查：
+- **机检**：`stylecheck.py` 项 14–27、30–33（读法与阈值表见 `stylecheck.md`）。无脚本时的 grep 粗查：
   `grep -c ";" sections/*.tex`、`grep -cE -- "---|: [a-z]" sections/*.tex`、`grep -c "textbf" sections/*.tex`、
   `grep -cin "moreover\|furthermore\|delve\|leverage" sections/*.tex`——粗查噪声大，准数以脚本为准。
 - **Markdown 与纯文本**：标题按节处理（方法、实验、问题节接受段落具体性检查，总结段与路线图段按所在节判定，
